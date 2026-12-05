@@ -223,7 +223,13 @@ OpenSSL.
          (1–1.5 → 2.5–3 ms, 4 thread trên 3 CPU client); em-uring `-t 2` tái lập (p99 7.7 ms x86,
          p999 14.9 ms arm). Ô chính giữ `-t 2`. Suy luận (chưa đo phía server): server làm cả loạt
          handshake (64 × ~200 µs ≈ 13 ms) trước request của kết nối đã bắt tay xong; em-uring làm
-         vậy một phần, em-epoll và hyper xen kẽ. Đang điều tra thứ tự xử lý của vòng uring.
+         vậy một phần, em-epoll và hyper xen kẽ. Đo phía server (local, 1280 kết nối/backend, đếm
+         số dispatch handshake chen trước fiber serving từ lúc được đánh thức tới lúc chạy) BÁC BỎ
+         phần này: uring trung bình 0.51 (p99 12), epoll 2.17 (p99 40); `send` phản hồi trên uring
+         chịu 0.02 dispatch chen trước. Không dùng accept multishot (`ur_accept` single-shot).
+         Thứ tự hàng đợi và thời điểm submit/gặt đã loại trừ. Còn nghi tầng kernel/TCP (send qua
+         ring so với `send()` tức thì: ACK, wake-up client, `COOP_TASKRUN`), chỉ đo được trên máy
+         có CPU cách ly. Không sửa; điều kiện xét lại: có máy yên để đo `recv`/gói tin cả hai backend.
      - Trục p99/p50 phạt server có p50 thấp: em thua nginx/hyper trên trục này nhưng p99 tuyệt đối
        tốt hơn.
      - Go thương lượng AES-256 với h2load (client chỉ chào AES-256), nên lý do để Go chỉ làm tham
