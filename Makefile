@@ -233,5 +233,20 @@ fuzz-http: $(B_FUZZ)/http_fuzz
 	$(B_FUZZ)/http_fuzz -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -print_final_stats=1 \
 	  -artifact_prefix=$(B_FUZZ)/ $(B_FUZZ)/http_work tests/fuzz/corpus/http
 
+# The same for em_http2_serve (tests/fuzz/http2_fuzz.c, h2c: the harness prepends the preface). Needs
+# nghttp2 headers and library as the h2 tests do; http2.c is compiled in with the rest.
+ifdef H2_TESTS
+.PHONY: fuzz-http2
+$(B_FUZZ)/http2_fuzz: tests/fuzz/http2_fuzz.c $(FUZZ_SRC) src/http2.c $(wildcard src/*.h) include/em.h include/em_http.h
+	@mkdir -p $(B_FUZZ)
+	clang -std=gnu11 -O1 -g $(WARN) -Iinclude $(HTTP_CF) $(H2_CF) -fno-omit-frame-pointer \
+	  -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+	  tests/fuzz/http2_fuzz.c $(FUZZ_SRC) src/http2.c $(H2_LIBS) -luring -lm -lpthread -o $@
+fuzz-http2: $(B_FUZZ)/http2_fuzz
+	@rm -rf $(B_FUZZ)/http2_work && mkdir -p $(B_FUZZ)/http2_work
+	$(B_FUZZ)/http2_fuzz -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -print_final_stats=1 \
+	  -artifact_prefix=$(B_FUZZ)/ $(B_FUZZ)/http2_work tests/fuzz/corpus_h2
+endif
+
 clean:
 	rm -rf build
