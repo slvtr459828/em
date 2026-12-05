@@ -17,6 +17,10 @@ char *em_http_put_u64(char *p, uint64_t v);
 /* Every send either protocol makes: TLS or plain, a deadline per call that makes progress (0 = none). */
 int em_http_send_all(int fd, em_tls *tls, int64_t send_ns, const char *p, size_t len);
 
+/* Receive (TLS or plain) that gives up at the absolute deadline dl (0 = none): -ETIMEDOUT with *own = 1
+ * when it is dl that expired, *own = 0 when the caller's scope deadline did (or on any other result). */
+ssize_t em_http_wait_recv(int fd, em_tls *tls, void *buf, size_t len, int64_t dl, int *own);
+
 /* Lingering close (see em_http_serve in em_http.h): FIN, then discard what the peer still sends. */
 void em_http_linger(int fd, void *buf, size_t cap);
 

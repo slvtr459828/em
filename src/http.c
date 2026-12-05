@@ -323,22 +323,23 @@ static int fail(em_http_conn *c, int status, int minor)
 
 /* em_recv that gives up at the absolute deadline dl (0 = none) through a scope. *own = the error
  * is -ETIMEDOUT and it is ours: the effective deadline is the min of dl and the caller's, so ours
- * fired only if it is strictly earlier. The caller's -ETIMEDOUT / -ECANCELED stay theirs. */
-static ssize_t recv_some(const em_http_conn *c, void *buf, size_t len)
+ * fired only if it is strictly earlier. The caller's -ETIMEDOUT / -ECANCELED stay theirs. Also used
+ * by http2.c. */
+ssize_t em_http_wait_recv(int fd, em_tls *tls, void *buf, size_t len, int64_t dl, int *own)
 {
-    return c->tls ? em_tls_recv(c->tls, buf, len) : em_recv(c->fd, buf, len);
+    *own = 0;
+    if (!dl) return tls ? em_tls_recv(tls, buf, len) : em_recv(fd, buf, len);
+    em_scope s;
+    em_scope_open(&s, dl);
+    ssize_t n = tls ? em_tls_recv(tls, buf, len) : em_recv(fd, buf, len);
+    if (n == -ETIMEDOUT) *own = !s.parent->deadline || dl < s.parent->deadline;
+    em_scope_close(&s); /* no children: nothing to wait for */
+    return n;
 }
 
 static ssize_t wait_recv(const em_http_conn *c, void *buf, size_t len, int64_t dl, int *own)
 {
-    *own = 0;
-    if (!dl) return recv_some(c, buf, len);
-    em_scope s;
-    em_scope_open(&s, dl);
-    ssize_t n = recv_some(c, buf, len);
-    if (n == -ETIMEDOUT) *own = !s.parent->deadline || dl < s.parent->deadline;
-    em_scope_close(&s); /* no children: nothing to wait for */
-    return n;
+    return em_http_wait_recv(c->fd, c->tls, buf, len, dl, own);
 }
 
 static int64_t idle_deadline(const em_http_conn *c)

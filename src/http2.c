@@ -9,8 +9,14 @@
  *   stream  one per request, runs the user's handler. em_http_respond hands the response to nghttp2,
  *           wakes the writer and parks until the stream closes (done, or reset).
  * The reader is a child fiber (not the caller's) so that the writer can end it: a scope owner is
- * not interrupted by its own scope's cancel. M1: a request without body (GET); one with a body is
- * answered 501. nghttp2 >= 1.57 only has the non-"2" mem_recv/mem_send, which newer versions keep. */
+ * not interrupted by its own scope's cancel. nghttp2 >= 1.57 only has the non-"2" mem_recv/mem_send,
+ * which newer versions keep.
+ *
+ * Request body: a DATA payload is copied once into the stream's buffer (allocated at the first DATA,
+ * so a GET never has one) and nghttp2 is told it was consumed (nghttp2_session_consume, option
+ * no_auto_window_update) only when the handler copies it out, so what is buffered never exceeds
+ * the windows below. Timeouts all hang on the reader's one recv deadline: it is the earliest of the
+ * connection's (preface + SETTINGS, header block, idle) and of the streams waiting in read_body. */
 #include <errno.h>
 #include <nghttp2/nghttp2.h>
 #include <stdlib.h>
@@ -34,6 +40,18 @@
 /* CONTINUATION frames in one header block (CVE-2024-27983/28182: nghttp2 < 1.62 does not count them,
  * and a distro may or may not have backported the fix). A block of max_header_bytes needs one. */
 #define MAX_CONT    16u
+/* Flow control windows (RFC 9113 6.9). A stream may have STREAM_WIN bytes of request body in flight: at
+ * 100 Mbit/s that is the bandwidth-delay product of 20 ms, and the 64 KiB default would cap one upload at
+ * 5 Mbit/s over a 100 ms path. The connection window is what bounds memory: a connection holds at most
+ * CONN_WIN bytes of unread request body in all its streams together (<= 1 MiB however many streams,
+ * the buffers grow with what arrives and are freed when the stream ends), and one stream that never
+ * reads can hold at most STREAM_WIN of it. */
+#define STREAM_WIN  (256u << 10)
+#define CONN_WIN    (1u << 20)
+#define RB_MIN      16384u     /* first size of a stream's body buffer */
+#define DEF_BODY    (1ull << 20)
+#define DEF_HDR_TO  30000000000ll
+#define DEF_IDLE    60000000000ll
 /* Finished streams a connection keeps for reuse: an h2s is max_header_bytes + max_headers entries, too big
  * for malloc's thread cache, so malloc/free of one per request cost more than the rest of the callbacks. */
 #define KEEP_STREAMS 16u
@@ -44,6 +62,10 @@ typedef struct h2s {
     uint8_t closed;             /* nghttp2 closed the stream: it no longer points here */
     uint8_t done;               /* no fiber points here (none yet, or it returned) */
     uint8_t responded, dead, head;
+    uint8_t rend;               /* the request is complete: END_STREAM seen */
+    uint8_t rst;                /* we submitted RST_STREAM */
+    uint8_t rto;                /* read_body wait ended by our idle timeout */
+    uint8_t has_cl;
     uint32_t err;               /* RST/close error code */
     int32_t id;
     struct h2c *c;
@@ -51,6 +73,11 @@ typedef struct h2s {
     em_fiber *waiter;           /* the handler, parked in respond */
     const char *body;           /* the response body: nghttp2 copies from it while it sends */
     size_t  blen, boff;
+    char   *rb;                 /* request body received and not read: rb[roff, rlen) */
+    size_t  rcap, roff, rlen;
+    uint64_t rcv, cl;           /* body bytes received; Content-Length */
+    int     rerr;               /* -EMSGSIZE: the body went over max_body_bytes */
+    int64_t rdl;                /* read_body is waiting: its idle deadline (0 = none) */
     size_t  nh, hn;             /* request headers so far, bytes used in hb */
     em_http_req req;
     em_http_header *hv;         /* max_headers entries, then hb: one malloc with the struct */
@@ -69,7 +96,13 @@ struct h2c {
     h2s    *streams;            /* every stream still pointed to by nghttp2 or by a fiber */
     h2s    *cur;                /* the request whose header block is being received (on_header: no map lookup) */
     h2s    *spare;              /* released streams, linked by next, at most KEEP_STREAMS */
-    unsigned nstreams, nspare, maxstreams, cont;
+    h2s    *hst;                /* the request whose header block is incomplete */
+    unsigned nstreams, nspare, maxstreams, cont, running, nreq, maxreq, nwait;
+    uint64_t maxbody;
+    int64_t hto, idle_ns;       /* 0 = none */
+    int64_t boot_dl, hdl, last; /* preface + SETTINGS due; header block due (0 = none); last sign of life */
+    int     ready, hpend;       /* the peer's SETTINGS is in; a header block is incomplete */
+    int     hard;               /* the connection ends now: the writer sends what is queued and stops */
     size_t  maxh, hcap;
     const void *pre;            /* bytes the h1 side already read */
     size_t  prelen;
@@ -103,6 +136,9 @@ static void release(h2s *st)
     if (st->next) st->next->prev = st->prev;
     c->nstreams--;
     if (c->cur == st) c->cur = NULL;
+    if (c->hst == st) c->hst = NULL;
+    free(st->rb);
+    st->rb = NULL;
     if (c->nspare < KEEP_STREAMS) {
         st->next = c->spare;
         c->spare = st;
@@ -126,16 +162,25 @@ static int on_begin_frame(nghttp2_session *ses, const nghttp2_frame_hd *hd, void
 {
     (void)ses;
     struct h2c *c = ud;
-    if (hd->type != NGHTTP2_CONTINUATION) c->cont = 0;
-    else if (++c->cont > MAX_CONT) return NGHTTP2_ERR_CALLBACK_FAILURE; /* fatal: serve closes */
+    if (hd->type != NGHTTP2_CONTINUATION) {
+        c->cont = 0;
+        c->hpend = 0; /* a header block is contiguous: another frame means it ended (a HEADERS sets it again) */
+    } else {
+        if (++c->cont > MAX_CONT) return NGHTTP2_ERR_CALLBACK_FAILURE; /* fatal: serve closes */
+        /* on_frame_recv does not come for a block whose stream we reset meanwhile */
+        if (hd->flags & NGHTTP2_FLAG_END_HEADERS) c->hpend = 0;
+    }
     return 0;
 }
 
 static int on_begin_headers(nghttp2_session *ses, const nghttp2_frame *f, void *ud)
 {
     struct h2c *c = ud;
+    c->hpend = 1;
     if (!is_request(f)) return 0;
-    if (c->nstreams >= c->maxstreams) { /* nghttp2 enforces it too, but only once the peer acked our SETTINGS */
+    if (c->nstreams >= c->maxstreams || (c->maxreq && c->nreq >= c->maxreq)) {
+        /* nghttp2 enforces the first too, but only once the peer acked our SETTINGS; the second: the GOAWAY
+         * for max_requests_per_conn names the last stream served, this one is past it */
         nghttp2_submit_rst_stream(ses, NGHTTP2_FLAG_NONE, f->hd.stream_id, NGHTTP2_REFUSED_STREAM);
         return 0;
     }
@@ -153,7 +198,9 @@ static int on_begin_headers(nghttp2_session *ses, const nghttp2_frame *f, void *
     c->streams = st;
     c->nstreams++;
     nghttp2_session_set_stream_user_data(ses, st->id, st);
-    c->cur = st;
+    c->cur = c->hst = st;
+    if (c->maxreq && ++c->nreq == c->maxreq) /* the last one: GOAWAY names it, the running streams finish */
+        nghttp2_submit_goaway(ses, NGHTTP2_FLAG_NONE, st->id, NGHTTP2_NO_ERROR, NULL, 0);
     return 0;
 }
 
@@ -166,6 +213,16 @@ static int on_header(nghttp2_session *ses, const nghttp2_frame *f, const uint8_t
     h2s *st = c->cur; /* a request's header block is contiguous, and on_begin_headers set cur for it */
     if (!st || st->id != f->hd.stream_id) return 0; /* refused */
     const char *k = (const char *)name;
+    if (nl == 14 && !memcmp(k, "content-length", 14)) { /* nghttp2 checked it, and that it matches the DATA total */
+        uint64_t v = 0;
+        for (size_t i = 0; i < vl; i++) {
+            unsigned d = val[i] - '0';
+            if (d > 9) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            if (v < (1ull << 56)) v = v * 10 + d; /* saturates, still over any max_body_bytes */
+        }
+        st->cl = v;
+        st->has_cl = 1;
+    }
     size_t room = c->hcap - st->hn;
     if (vl > room || (name[0] != ':' && nl > room - vl)) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; /* RST_STREAM */
     char *v = st->hb + st->hn;
@@ -194,16 +251,46 @@ static int on_header(nghttp2_session *ses, const nghttp2_frame *f, const uint8_t
 
 static int stream_fn(void *arg);
 
+static void wake_stream(h2s *st)
+{
+    if (st->waiter) em_unpark(st->waiter);
+}
+
 static int on_frame_recv(nghttp2_session *ses, const nghttp2_frame *f, void *ud)
 {
     struct h2c *c = ud;
-    if (!is_request(f)) return 0;
+    int end = f->hd.flags & NGHTTP2_FLAG_END_STREAM;
+    switch (f->hd.type) {
+    case NGHTTP2_SETTINGS:
+        if (!(f->hd.flags & NGHTTP2_FLAG_ACK)) c->ready = 1;
+        return 0;
+    case NGHTTP2_DATA: {
+        h2s *st = stream_of(ses, f->hd.stream_id);
+        if (st && end) { st->rend = 1; wake_stream(st); }
+        return 0;
+    }
+    case NGHTTP2_HEADERS:
+        break;
+    default:
+        return 0;
+    }
+    c->hpend = 0;
+    c->hst = NULL;
     h2s *st = stream_of(ses, f->hd.stream_id);
     if (!st) return 0;
-    if (!(f->hd.flags & NGHTTP2_FLAG_END_STREAM) || !st->req.method || !st->req.path) {
-        /* M1: a request body (or CONNECT) is not served. The response ends the stream; DATA that
-         * still arrives is dropped by nghttp2, which keeps the connection's window open. */
+    if (!is_request(f)) { /* trailers: not served, they only end the body */
+        if (end) { st->rend = 1; wake_stream(st); }
+        return 0;
+    }
+    st->rend = end != 0;
+    if (!st->req.method || !st->req.path) {
+        /* CONNECT is not served. The response ends the stream; DATA that still arrives is dropped. */
         static const nghttp2_nv nv[] = { NV_STATIC(":status", "501"), NV_STATIC("content-length", "0") };
+        nghttp2_submit_response(ses, st->id, nv, 2, NULL);
+        return 0;
+    }
+    if (st->has_cl && st->cl > c->maxbody) { /* before the handler, as h1 */
+        static const nghttp2_nv nv[] = { NV_STATIC(":status", "413"), NV_STATIC("content-length", "0") };
         nghttp2_submit_response(ses, st->id, nv, 2, NULL);
         return 0;
     }
@@ -211,23 +298,91 @@ static int on_frame_recv(nghttp2_session *ses, const nghttp2_frame *f, void *ud)
     st->req.nheaders = st->nh;
     st->req.minor_version = 1;
     st->req.version = 20;
+    st->req.content_length = st->has_cl ? (int64_t)st->cl : end ? 0 : -1;
     st->head = st->req.method_len == 4 && !memcmp(st->req.method, "HEAD", 4);
     st->done = 0;
     if (em_spawn(c->sc, stream_fn, st) != 0) {
         st->done = 1;
         nghttp2_submit_rst_stream(ses, NGHTTP2_FLAG_NONE, st->id, NGHTTP2_REFUSED_STREAM);
+        return 0;
     }
+    c->running++;
+    return 0;
+}
+
+/* A response that ends while the request has not (the handler never read the body, 413, 501, or it
+ * answered early) is followed by RST_STREAM(NO_ERROR) (RFC 9113 8.1): the peer stops sending. Waiting
+ * for the peer to finish instead would keep the stream, and the handler's respond, at its mercy. */
+static int on_frame_send(nghttp2_session *ses, const nghttp2_frame *f, void *ud)
+{
+    (void)ud;
+    if ((f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) || !(f->hd.flags & NGHTTP2_FLAG_END_STREAM))
+        return 0;
+    h2s *st = stream_of(ses, f->hd.stream_id);
+    if (st && !st->rend && !st->rst) {
+        st->rst = 1;
+        nghttp2_submit_rst_stream(ses, NGHTTP2_FLAG_NONE, st->id, NGHTTP2_NO_ERROR);
+    }
+    return 0;
+}
+
+/* Body bytes nobody will read: consumed at once, or the windows would never reopen. */
+static int drop(struct h2c *c, int32_t id, size_t n, int ret)
+{
+    nghttp2_session_consume(c->ses, id, n);
+    return ret;
+}
+
+static int on_data(nghttp2_session *ses, uint8_t flags, int32_t id, const uint8_t *d, size_t n, void *ud)
+{
+    (void)flags;
+    struct h2c *c = ud;
+    h2s *st = stream_of(ses, id);
+    if (!st || st->done || st->responded || st->closed || st->rerr) return drop(c, id, n, 0);
+    st->rcv += n;
+    if (st->rcv > c->maxbody) {
+        st->rerr = -EMSGSIZE;
+        wake_stream(st);
+        return drop(c, id, n, 0);
+    }
+    size_t used = st->rlen - st->roff;
+    if (used + n > STREAM_WIN) return drop(c, id, n, NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE); /* RST_STREAM */
+    if (st->rlen + n > st->rcap) {
+        if (st->roff) { /* compact first: the handler is partway through the last chunk */
+            memmove(st->rb, st->rb + st->roff, used);
+            st->rlen = used;
+            st->roff = 0;
+        }
+        if (st->rlen + n > st->rcap) {
+            size_t cap = st->rcap ? st->rcap : RB_MIN;
+            while (cap < st->rlen + n) cap *= 2;
+            if (cap > STREAM_WIN) cap = STREAM_WIN;
+            char *p = realloc(st->rb, cap);
+            if (!p) return drop(c, id, n, NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE);
+            st->rb = p;
+            st->rcap = cap;
+        }
+    }
+    memcpy(st->rb + st->rlen, d, n);
+    st->rlen += n;
+    wake_stream(st);
     return 0;
 }
 
 static int on_stream_close(nghttp2_session *ses, int32_t id, uint32_t code, void *ud)
 {
-    (void)ud;
     h2s *st = stream_of(ses, id);
     if (!st) return 0;
     st->closed = 1;
     st->err = code;
-    if (st->waiter) em_unpark(st->waiter);
+    if (st->rlen > st->roff) { /* unread body: its share of the connection window goes back */
+        nghttp2_session_consume_connection(ses, st->rlen - st->roff);
+        wake_writer(ud);
+    }
+    free(st->rb);
+    st->rb = NULL;
+    st->rlen = st->roff = st->rcap = 0;
+    wake_stream(st);
     if (st->done) release(st);
     return 0;
 }
@@ -259,7 +414,7 @@ int em_http2_respond(em_http_conn *hc, int status, const em_http_header *h, size
     h2s *st = (h2s *)hc;
     struct h2c *c = st->c;
     if (st->responded) return -EALREADY;
-    if (st->closed || st->dead) return -ECANCELED;
+    if (st->closed || st->dead || st->rst) return -ECANCELED;
     if (status < 200 || status > 999) return -EINVAL; /* h2 has no interim responses here */
     if (nh > MAX_RESP_HDRS) return -EMSGSIZE;
     char code[3] = { (char)('0' + status / 100), (char)('0' + status / 10 % 10), (char)('0' + status % 10) };
@@ -293,11 +448,45 @@ int em_http2_respond(em_http_conn *hc, int status, const em_http_header *h, size
     return st->err ? -ECANCELED : 0;
 }
 
+/* A request without a body is complete from the start: 0 at once. Waits are bounded by idle_timeout_ns
+ * (the reader's deadline scan, see expire): -ETIMEDOUT, and the stream is reset. */
 ssize_t em_http2_read_body(em_http_conn *hc, void *buf, size_t len)
 {
-    (void)buf;
-    if (((h2s *)hc)->responded) return -EALREADY;
-    return len ? 0 : -EINVAL; /* M1: no request has a body */
+    h2s *st = (h2s *)hc;
+    struct h2c *c = st->c;
+    if (st->responded) return -EALREADY;
+    if (!len) return -EINVAL;
+    for (;;) {
+        if (st->closed || st->dead || st->rst) return -ECANCELED; /* before the response: the peer reset it */
+        size_t avail = st->rlen - st->roff;
+        if (avail) {
+            size_t n = avail < len ? avail : len;
+            memcpy(buf, st->rb + st->roff, n);
+            st->roff += n;
+            if (st->roff == st->rlen) st->roff = st->rlen = 0;
+            nghttp2_session_consume(c->ses, st->id, n); /* the windows reopen as the handler reads */
+            wake_writer(c);
+            return (ssize_t)n;
+        }
+        if (st->rerr) return st->rerr; /* before rend: the bytes over the limit were dropped, the body is not whole */
+        if (st->rend) return 0;
+        st->waiter = em_self();
+        if (c->idle_ns) {
+            st->rdl = em_now() + c->idle_ns;
+            c->nwait++;
+        }
+        int r = em_park();
+        st->waiter = NULL;
+        if (st->rdl) { st->rdl = 0; c->nwait--; }
+        if (st->rto) {
+            st->rto = 0;
+            st->rst = 1;
+            nghttp2_submit_rst_stream(c->ses, NGHTTP2_FLAG_NONE, st->id, NGHTTP2_CANCEL);
+            wake_writer(c);
+            return -ETIMEDOUT;
+        }
+        if (r) { st->dead = 1; return r; }
+    }
 }
 
 static int stream_fn(void *arg)
@@ -305,9 +494,13 @@ static int stream_fn(void *arg)
     h2s *st = arg;
     struct h2c *c = st->c;
     c->h((em_http_conn *)st, &st->req, c->arg);
-    if (!st->responded) em_http2_respond((em_http_conn *)st, 500, NULL, 0, NULL, 0);
+    if (!st->responded) em_http2_respond((em_http_conn *)st, st->rerr == -EMSGSIZE ? 413 : 500, NULL, 0, NULL, 0);
     st->done = 1;
     if (st->closed) release(st);
+    if (!--c->running) { /* idle counts from here */
+        c->last = em_now();
+        wake_writer(c); /* it may have been waiting for the streams to finish */
+    }
     return 0; /* a nonzero return would cancel the connection's scope */
 }
 
@@ -352,39 +545,103 @@ static int writer(void *arg)
         ssize_t n = drain(c);
         if (n < 0) { fail(c, (int)n); break; }
         if (n) continue; /* sending yielded: more may have been queued meanwhile; ask again before parking */
-        if (!nghttp2_session_want_read(c->ses) && !nghttp2_session_want_write(c->ses)) { c->lng = 1; break; }
+        if (!nghttp2_session_want_read(c->ses) && !nghttp2_session_want_write(c->ses) && (!c->running || c->hard)) {
+            c->lng = !c->hard;
+            break;
+        }
         c->wf = em_self();
         int r = em_park();
         c->wf = NULL;
-        if (r) break; /* cancelled: whoever did it is the reason */
+        if (r) { fail(c, r); break; } /* cancelled: by the caller's scope (we ended it ourselves: closing is set) */
     }
     end(c);
     return 0;
 }
 
-/* 1 = stop reading. */
+/* 1 = stop reading and let the streams finish (GOAWAY sent or received and none left), 2 = stop and end. */
 static int feed(struct h2c *c, const void *p, size_t n)
 {
     ssize_t r = nghttp2_session_mem_recv(c->ses, p, n);
     wake_writer(c); /* acks, window updates, a response */
-    return r != (ssize_t)n || !nghttp2_session_want_read(c->ses);
+    if (!c->hpend) c->hdl = 0;
+    else if (!c->hdl && c->hto) c->hdl = em_now() + c->hto; /* a header block is still open: its clock starts */
+    if (r != (ssize_t)n) return 2;
+    return !nghttp2_session_want_read(c->ses);
+}
+
+/* GOAWAY and close, without a linger: the peer is idle or slow, not sending bytes it expects us to read. */
+static void goaway(struct h2c *c)
+{
+    c->hard = 1;
+    nghttp2_session_terminate_session(c->ses, NGHTTP2_NO_ERROR);
+    wake_writer(c);
+}
+
+/* The reader's wait ended at our own deadline. 1 = the connection is ending (the writer finishes it). */
+static int expire(struct h2c *c)
+{
+    int64_t now = em_now();
+    if (!c->ready && c->boot_dl && now >= c->boot_dl) { goaway(c); return 1; }
+    if (c->hdl && now >= c->hdl) {
+        h2s *st = c->hst;
+        if (!st) { goaway(c); return 1; }
+        /* the header block cannot be dropped (HPACK state is the connection's): reset the stream, nghttp2
+         * keeps decoding what follows, and the peer gets one more header_timeout to finish it */
+        c->hst = NULL;
+        st->rst = 1;
+        nghttp2_submit_rst_stream(c->ses, NGHTTP2_FLAG_NONE, st->id, NGHTTP2_CANCEL);
+        wake_writer(c);
+        c->hdl = now + c->hto;
+    }
+    if (c->idle_ns && now - c->last >= c->idle_ns) {
+        if (!c->running) { goaway(c); return 1; }
+        c->last = now; /* a stream is running: not idle, look again in idle_ns */
+    }
+    if (c->nwait) {
+        for (h2s *st = c->streams; st; st = st->next)
+            if (st->rdl && !st->rto && now >= st->rdl) {
+                st->rto = 1;
+                wake_stream(st);
+            }
+    }
+    return 0;
+}
+
+static int64_t next_deadline(const struct h2c *c)
+{
+    int64_t dl = !c->ready ? c->boot_dl : 0;
+    if (c->hdl && (!dl || c->hdl < dl)) dl = c->hdl;
+    if (c->idle_ns && (!dl || c->last + c->idle_ns < dl)) dl = c->last + c->idle_ns;
+    if (c->nwait)
+        for (const h2s *st = c->streams; st; st = st->next)
+            if (st->rdl && !st->rto && (!dl || st->rdl < dl)) dl = st->rdl;
+    return dl;
 }
 
 static int reader(void *arg)
 {
     struct h2c *c = arg;
-    int stop = c->prelen && feed(c, c->pre, c->prelen);
+    int stop = c->prelen ? feed(c, c->pre, c->prelen) : 0;
+    int fresh = 1; /* bytes arrived since the last timer: the idle clock restarts */
     while (!stop) {
-        ssize_t n = c->tls ? em_tls_recv(c->tls, c->buf, RBUF) : em_recv(c->fd, c->buf, RBUF);
+        if (fresh) c->last = em_now();
+        fresh = 0;
+        int own;
+        ssize_t n = em_http_wait_recv(c->fd, c->tls, c->buf, RBUF, next_deadline(c), &own);
+        if (n == -ETIMEDOUT && own) {
+            if (expire(c)) return 0; /* GOAWAY queued: the writer sends it and ends the connection */
+            continue;
+        }
         if (c->tls && n == -ECONNRESET) n = 0; /* TCP closed without close_notify: harmless, as in h1 */
         if (n <= 0) {
             if (n) fail(c, (int)n);
             break;
         }
+        fresh = 1;
         stop = feed(c, c->buf, (size_t)n);
     }
-    c->lng |= stop;
-    end(c);
+    c->lng |= stop != 0;
+    if (stop != 1) end(c); /* 1: the streams still running finish, then the writer ends it */
     return 0;
 }
 
@@ -400,6 +657,13 @@ int em_http2_serve(int fd, em_tls *tls, const em_http_cfg *cfg, em_http_handler 
     c->hcap = cfg && cfg->max_header_bytes ? cfg->max_header_bytes : DEF_HCAP;
     c->maxh = cfg && cfg->max_headers ? cfg->max_headers : DEF_HDRS;
     c->maxstreams = cfg && cfg->max_concurrent_streams ? cfg->max_concurrent_streams : DEF_STREAMS;
+    c->maxreq = cfg ? cfg->max_requests_per_conn : 0;
+    c->maxbody = cfg && cfg->max_body_bytes ? cfg->max_body_bytes : DEF_BODY;
+    int64_t hto = !cfg || !cfg->header_timeout_ns ? DEF_HDR_TO : cfg->header_timeout_ns;
+    int64_t ito = !cfg || !cfg->idle_timeout_ns ? DEF_IDLE : cfg->idle_timeout_ns;
+    c->hto = hto > 0 ? hto : 0;
+    c->idle_ns = ito > 0 ? ito : 0;
+    c->boot_dl = c->hto ? em_now() + c->hto : 0;
 
     nghttp2_session_callbacks *cb;
     if (nghttp2_session_callbacks_new(&cb)) { free(c); return -ENOMEM; }
@@ -407,13 +671,21 @@ int em_http2_serve(int fd, em_tls *tls, const em_http_cfg *cfg, em_http_handler 
     nghttp2_session_callbacks_set_on_begin_headers_callback(cb, on_begin_headers);
     nghttp2_session_callbacks_set_on_header_callback(cb, on_header);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cb, on_frame_recv);
+    nghttp2_session_callbacks_set_on_frame_send_callback(cb, on_frame_send);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, on_data);
     nghttp2_session_callbacks_set_on_stream_close_callback(cb, on_stream_close);
-    int rc = nghttp2_session_server_new(&c->ses, cb, c);
+    nghttp2_option *opt;
+    if (nghttp2_option_new(&opt)) { nghttp2_session_callbacks_del(cb); free(c); return -ENOMEM; }
+    nghttp2_option_set_no_auto_window_update(opt, 1); /* WINDOW_UPDATE only as the handler consumes */
+    int rc = nghttp2_session_server_new2(&c->ses, cb, c, opt);
+    nghttp2_option_del(opt);
     nghttp2_session_callbacks_del(cb);
     if (rc) { free(c); return -ENOMEM; }
     nghttp2_settings_entry iv[] = { { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, c->maxstreams },
-                                    { NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, (uint32_t)c->hcap } };
-    nghttp2_submit_settings(c->ses, NGHTTP2_FLAG_NONE, iv, 2);
+                                    { NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, (uint32_t)c->hcap },
+                                    { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, STREAM_WIN } };
+    nghttp2_submit_settings(c->ses, NGHTTP2_FLAG_NONE, iv, 3);
+    nghttp2_submit_window_update(c->ses, NGHTTP2_FLAG_NONE, 0, CONN_WIN - NGHTTP2_INITIAL_CONNECTION_WINDOW_SIZE);
 
     em_scope sc;
     em_scope_open(&sc, 0);

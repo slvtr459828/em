@@ -10,7 +10,19 @@
  * Transfer-Encoding other than "chunked" 501; Expect other than 100-continue 417; a
  * Content-Length over max_body_bytes 413; a folded header line (obs-fold) 400; a header block
  * over max_header_bytes 431.
- * Plain or TLS (see em_http_serve). Not here: streamed responses (one em_http_respond per request). */
+ * Plain or TLS (see em_http_serve). Not here: streamed responses (one em_http_respond per request).
+ *
+ * HTTP/2 (link libem_http2.a and nghttp2 >= 1.57): em_http_serve speaks h2 when ALPN chose "h2" or a
+ * plain connection starts with the h2c prior-knowledge preface; the handler is the same and runs on
+ * one fiber per stream. Request bodies are read with em_http_read_body: DATA is buffered per stream
+ * and WINDOW_UPDATE goes out only as the handler reads, so a handler that does not read stalls its
+ * client and no more than the windows (256 KiB per stream, 1 MiB per connection) is ever held. A body
+ * the handler leaves unread is discarded: once the response has gone out the stream is reset with
+ * RST_STREAM(NO_ERROR) (RFC 9113 8.1). A Content-Length over max_body_bytes is answered 413 before
+ * the handler. When the peer resets a stream (or its connection scope ends) the stream's
+ * em_http_read_body and em_http_respond return -ECANCELED. The limits and timeouts of em_http_cfg apply
+ * as noted on each field. Not here: trailers, server push, priority, Expect: 100-continue (h2 clients
+ * rarely send it), a body stream in both directions. */
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -29,7 +41,8 @@ typedef struct em_http_req {
     int minor_version;                    /* 0 = HTTP/1.0, 1 = HTTP/1.1 */
     const em_http_header *headers;
     size_t nheaders;
-    int64_t content_length;               /* body: Content-Length; 0 = no body; -1 = chunked */
+    int64_t content_length;               /* body: Content-Length; 0 = no body; -1 = chunked (h2: no
+                                           * Content-Length and the request is not complete yet) */
     int version;                          /* 10, 11 (HTTP/1.x) or 20 (HTTP/2, libem_http2.a: :authority is
                                            * the "host" header, minor_version is 1) */
 } em_http_req;
@@ -40,15 +53,25 @@ typedef struct em_http_conn em_http_conn; /* opaque */
 typedef struct em_http_cfg {
     size_t   max_header_bytes;        /* read buffer = request line + headers; default 8192 */
     size_t   max_headers;             /* default 64 */
-    unsigned max_requests_per_conn;   /* close after this many; default 0 = unlimited */
+    unsigned max_requests_per_conn;   /* close after this many; default 0 = unlimited. h2: after this many
+                                       * streams the server sends GOAWAY naming the last one it serves (a
+                                       * stream that arrives after it is refused: REFUSED_STREAM), the
+                                       * running streams finish, then serve returns 0 */
     uint64_t max_body_bytes;          /* default 1 MiB: a larger Content-Length is answered 413
                                        * before the handler; a chunked body over it makes
                                        * em_http_read_body return -EMSGSIZE */
     int64_t  header_timeout_ns;       /* first byte of a request to the end of its head; default
-                                       * 30 s; -1 = none. Expiry: 408, then close */
+                                       * 30 s; -1 = none. Expiry: 408, then close. h2: from the start of
+                                       * the connection to the peer's SETTINGS (expiry: GOAWAY, close),
+                                       * and from a stream's first HEADERS to END_HEADERS (expiry:
+                                       * RST_STREAM for it; the peer then has one more header_timeout
+                                       * to finish the block, as HPACK needs it, or GOAWAY and close) */
     int64_t  idle_timeout_ns;         /* wait for the next request on a kept connection, and each
                                        * wait for body bytes; default 60 s; -1 = none. Expiry
-                                       * between requests: close without a response */
+                                       * between requests: close without a response. h2: no stream
+                                       * running and no frame for this long: GOAWAY, close; each
+                                       * em_http_read_body wait: -ETIMEDOUT and RST_STREAM(CANCEL) for
+                                       * the stream (no 408: the stream is gone) */
     int64_t  send_timeout_ns;         /* a send that moves no byte for this long drops the
                                        * connection (like nginx send_timeout: a big response to a
                                        * slow reader that keeps taking data is not cut); default
@@ -58,7 +81,8 @@ typedef struct em_http_cfg {
                                        * result) and has its own deadline, and an expiry breaks the
                                        * em_tls (its calls then return -EPIPE: close it). No partial
                                        * response is followed by anything: serve returns -ETIMEDOUT,
-                                       * em_http_respond returns it to the handler first */
+                                       * em_http_respond returns it to the handler first. h2: the same
+                                       * for each send of the connection's writer; the connection ends */
     unsigned max_concurrent_streams;  /* HTTP/2: SETTINGS_MAX_CONCURRENT_STREAMS; default 100 */
 } em_http_cfg;
 
@@ -84,7 +108,10 @@ int em_http_respond(em_http_conn *c, int status, const em_http_header *h, size_t
  * max_body_bytes), -EPROTO (bad chunked framing), -ECONNRESET (peer closed mid-body),
  * -ETIMEDOUT (idle_timeout or the scope deadline), -ECANCELED, a recv error. After an error the
  * connection closes when the handler returns; without a response from the handler, serve answers
- * 413 for -EMSGSIZE, 400 for -EPROTO, 408 for -ETIMEDOUT, nothing for the others. */
+ * 413 for -EMSGSIZE, 400 for -EPROTO, 408 for -ETIMEDOUT, nothing for the others.
+ * h2: the same calls, and the connection stays: -EMSGSIZE (DATA over max_body_bytes, after the
+ * bytes within it; unanswered it is a 413), -ETIMEDOUT (idle_timeout: the stream is reset, so the
+ * handler cannot answer 408), -ECANCELED (the peer reset the stream, or the connection ended). */
 ssize_t em_http_read_body(em_http_conn *c, void *buf, size_t len);
 
 /* The handler runs on the connection's fiber. It returns 0 after calling em_http_respond. A
