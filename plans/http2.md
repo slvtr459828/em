@@ -194,6 +194,8 @@ OpenSSL.
    trước khi làm tiếp: nếu chi phí mỗi stream đứng sai chỗ thì sửa kiến trúc trước.
 2. **M2:** body và flow control, giới hạn, timeout, GOAWAY, RST, test tấn công, h2spec đầy đủ,
    fuzz.
+   - **M2 core: XONG** (`src/http2.c`, test `t64_h2_body`, `t65_h2_timeout`, `t66_h2_lifecycle`).
+     Còn lại của M2: test tấn công và fuzz (agent khác), h2spec đầy đủ.
 3. **M3:** các đối thủ còn lại, ô churn, README, doc trong `em_http.h`.
 
 ## KHÔNG làm (đợt 2)
@@ -215,4 +217,23 @@ OpenSSL.
 Trade-off: xem các mục ở trên (fiber và buffer cho mỗi stream, copy DATA một lần, nghttp2 lấy từ
 hệ thống).
 
-Nợ: không có, vì chưa implement.
+M2 core, các quyết định đã chốt:
+
+- **Window: 256 KiB mỗi stream, 1 MiB cả connection** (`STREAM_WIN`, `CONN_WIN`). Bộ nhớ body chưa
+  đọc của một connection không vượt 1 MiB (cộng phần nghttp2 giữ), mỗi stream không vượt 256 KiB;
+  buffer của stream lớn dần từ 16 KiB tới đúng mức data đã tới, GET không cấp buffer. Giá: một
+  stream đơn lẻ có BDP lớn hơn 256 KiB (RTT lớn, băng thông cao) bị chặn throughput upload; tăng
+  `STREAM_WIN` khi có số đo cho thấy upload chậm vì window. Với 4 stream cùng upload thì connection
+  window 1 MiB là trần chung.
+- **WINDOW_UPDATE chỉ khi handler đã đọc** (`no_auto_window_update` + `nghttp2_session_consume`).
+  Byte chưa đọc khi stream đóng được trả lại connection window để không làm nghẹt stream khác.
+- **Handler không đọc body:** response xong khi request chưa hết thì gửi RST_STREAM(NO_ERROR)
+  (RFC 9113 mục 8.1) rồi bỏ phần body còn lại, thay vì giữ stream mở chờ. Giá: client cứ gửi tiếp
+  sẽ bị cắt; chấp nhận vì handler đã quyết không cần body.
+- **Timeout:** timer duy nhất là deadline của lần recv của reader (min của boot, header block,
+  idle, và các `read_body` đang chờ); hết hạn thì `expire()` quét. Header block không bỏ dở được
+  (trạng thái HPACK): hết `header_timeout_ns` thì RST stream đó, thêm một lần `header_timeout_ns`
+  nữa mà block chưa xong thì GOAWAY và đóng.
+- `Expect: 100-continue` trên h2: chưa làm.
+
+Nợ: không có.
