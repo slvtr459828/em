@@ -32,7 +32,7 @@ on:
         type: boolean
         default: false
       h2only:
-        description: "bench: only the HTTP/2 cells, h2c and h2 over TLS (ONLY=h2, plans/http2.md M1): em-h2-* vs nginx and h2o, driven by h2load, plus the em h1 keep-alive reference; not with tlsonly or httponly; rivals does not apply; use rounds >= 9 for the verdicts"
+        description: "bench: only the HTTP/2 cells, h2c, h2 over TLS and h2 TLS churn (ONLY=h2, plans/http2.md): em-h2-* vs nginx, h2o, haproxy and hyper (Go net/http h2 over TLS as a reference), driven by h2load, plus the em h1 keep-alive reference; not with tlsonly or httponly; rivals does not apply; use rounds >= 9 for the verdicts"
         type: boolean
         default: false
       httpab:
@@ -64,8 +64,10 @@ jobs:
     # httponly: (7 servers x 8 plain cells + 7 TLS servers x 3 TLS cells) x 9 rounds x ~11.5 s = ~133 min + build (Rust
     # client and hyper ~10 min, em_http, h2o from source ~5 min cold: its build is cached, the Go toolchain download is
     # cached too) = ~148 min: over the 150 of the default rivals with no margin, so httponly has its own 200. Keep rivals=rust with it.
-    # h2only: 8 cells x 6 servers (em x 2 backends, nginx, h2o, the two em h1 references) = 48 runs per round x 9 rounds
-    # x ~12 s = ~90 min + build (em_http_h2, h2o from source ~5 min cold, cached) = ~100 min.
+    # h2only: plain 4 cells x 8 servers (em x 2 backends, nginx, h2o, haproxy, hyper, the two em h1 references) + TLS
+    # 4 cells x 9 servers (the same plus Go) + h2churntls x 7 servers (no em h1) = 75 runs per round x 9 rounds x ~12 s =
+    # ~135 min (the churn runs take $DURATION plus ~3 s of the last h2load) + build (em_http_h2, h2o from source ~5 min cold,
+    # hyper_http ~1 min on top of the cached Rust build, Go toolchain cached) = ~150 min: inside the 200 of httponly/h2only.
     # httpab: 8 cells x 2 backends x 2 versions x 9 rounds x ~11 s = ~53 min + two em_http builds and the client (~12 min
     # cold): inside the default 150.
     # The native servers add a cold build of ~30 min (photon and its pinned liburing/libaio, asio, libuv, go download,
@@ -113,11 +115,12 @@ jobs:
       - name: h2 deps
         if: inputs.h2only
         # h2load (nghttp2-client) drives the cells; libnghttp2-dev (1.59 on 24.04, floor 1.57) links libem_http2; the rest
-        # as in http deps (nginx is launched by bench/http/nginx.sh, h2o is built from source)
+        # as in http deps (nginx and haproxy are launched by bench/http/*.sh, h2o is built from source, hyper_http and the Go
+        # server by bench/run.sh with the Rust toolchain installed above and bench/go/build.sh)
         run: |
-          sudo apt-get install -y --no-install-recommends nghttp2-client libnghttp2-dev nginx build-essential cmake git \
+          sudo apt-get install -y --no-install-recommends nghttp2-client libnghttp2-dev nginx haproxy build-essential cmake git \
             pkg-config zlib1g-dev openssl curl ca-certificates tar gzip
-          sudo systemctl disable --now nginx || true
+          sudo systemctl disable --now nginx haproxy || true
           h2load --version
       - uses: actions/cache@v4
         if: inputs.httponly || inputs.h2only
