@@ -47,7 +47,7 @@ HTTP_TLS_TESTS := $(addsuffix _tls,$(HTTP_TESTS))
 TESTS     += $(TLS_TESTS) $(HTTP_TLS_TESTS)
 endif
 
-# em_http2 (libem_http2.a, tests t60 t61 t63, h2_server) needs nghttp2 >= 1.57 (checked in src/http2.c).
+# em_http2 (libem_http2.a, tests t60 t61 t63 t70..t72, h2_server) needs nghttp2 >= 1.57 (checked in src/http2.c).
 # pkg-config libnghttp2, or NGHTTP2_PREFIX=dir (include/, lib/ or lib64/), which builds into its own
 # dir like TLS_PREFIX. Without nghttp2 everything else builds and `make test` says the h2 parts were
 # skipped. Over TLS each h2 test is the same source built with -DHTTP_TLS (h2 through ALPN).
@@ -69,7 +69,8 @@ H2_LIBS := $(shell $(PKG_CONFIG) --libs libnghttp2)
 endif
 endif
 ifeq ($(H2_FOUND),yes)
-H2_TESTS := tests/t60_h2_get tests/t61_h2_streams tests/t63_h2_continuation_flood
+H2_TESTS := tests/t60_h2_get tests/t61_h2_streams tests/t63_h2_continuation_flood \
+  tests/t70_h2_rapid_reset tests/t71_h2_hpack_bomb tests/t72_h2_control_flood
 TESTS += $(H2_TESTS)
 ifeq ($(TLS_FOUND),yes)
 H2_TLS_TESTS := $(addsuffix _tls,$(H2_TESTS))
@@ -131,7 +132,7 @@ $(1)/libem_http2.a: $(1)/http2.o
 	rm -f $$@ && ar rcs $$@ $$^
 # libem_http.a references em_http2_serve weak, and a weak reference extracts nothing from an archive:
 # -u makes the link need it, so http2.o comes in (a program that wants h2 links like this)
-$(addprefix $(1)/,$(notdir $(H2_TESTS))): $(1)/%: tests/%.c tests/http_util.h tests/h2_util.h include/em_http.h $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem.a
+$(addprefix $(1)/,$(notdir $(H2_TESTS))): $(1)/%: tests/%.c tests/http_util.h tests/h2_util.h tests/h2_attack.h include/em_http.h $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem.a
 	$(CC) $(2) $(H2_CF) -Wl,-u,em_http2_serve $$< $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem.a $(H2_LIBS) -luring -lm -lpthread -o $$@
 endif
 ifdef TLS_TESTS
@@ -146,7 +147,7 @@ $(addprefix $(1)/,$(notdir $(TLS_TESTS))): $(1)/%: tests/%.c tests/tls_util.h $(
 $(addprefix $(1)/,$(notdir $(HTTP_TLS_TESTS))): $(1)/%_tls: tests/%.c tests/http_util.h tests/tls_util.h include/em_http.h $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a
 	$(CC) $(2) -DHTTP_TLS $(TLS_CF) $$< $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a $(TLS_LIBS) -luring -lm -lpthread -o $$@
 ifdef H2_TESTS
-$(addprefix $(1)/,$(notdir $(H2_TLS_TESTS))): $(1)/%_tls: tests/%.c tests/http_util.h tests/h2_util.h tests/tls_util.h include/em_http.h $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a
+$(addprefix $(1)/,$(notdir $(H2_TLS_TESTS))): $(1)/%_tls: tests/%.c tests/http_util.h tests/h2_util.h tests/h2_attack.h tests/tls_util.h include/em_http.h $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a
 	$(CC) $(2) -DHTTP_TLS $(TLS_CF) $(H2_CF) -Wl,-u,em_http2_serve $$< $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a $(H2_LIBS) $(TLS_LIBS) -luring -lm -lpthread -o $$@
 $(1)/h2_server: tests/h2_server.c tests/tls_util.h $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a
 	$(CC) $(2) $(TLS_CF) $(H2_CF) -Isrc -Wl,-u,em_http2_serve $$< $(1)/libem_http2.a $(1)/libem_http.a $(1)/libem_tls.a $(1)/libem.a $(H2_LIBS) $(TLS_LIBS) -luring -lm -lpthread -o $$@
@@ -162,7 +163,7 @@ BACKENDS ?= uring epoll
 run_tests = set -e; for b in $(BACKENDS); do echo "=== EM_BACKEND=$$b"; \
   for t in $(notdir $(TESTS)); do echo "== $$t"; EM_BACKEND=$$b $(1)/$$t; done; done
 
-no_h2_msg = $(if $(H2_TESTS),,@echo "SKIPPED: HTTP/2 tests t60 t61 t63 and libem_http2 (libnghttp2 not found by $(PKG_CONFIG), set NGHTTP2_PREFIX)")
+no_h2_msg = $(if $(H2_TESTS),,@echo "SKIPPED: HTTP/2 tests t60 t61 t63 t70..t72 and libem_http2 (libnghttp2 not found by $(PKG_CONFIG), set NGHTTP2_PREFIX)")
 no_tls_msg = $(if $(TLS_TESTS),,@echo "SKIPPED: TLS tests t40..t46, the HTTP tests over TLS and libem_tls (openssl not found by $(PKG_CONFIG))")
 
 test: $(addprefix $(B_REL)/,$(notdir $(TESTS)))
