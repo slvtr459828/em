@@ -47,7 +47,7 @@ HTTP_TLS_TESTS := $(addsuffix _tls,$(HTTP_TESTS))
 TESTS     += $(TLS_TESTS) $(HTTP_TLS_TESTS)
 endif
 
-# em_http2 (libem_http2.a, tests t60 t61 t63, h2_server) needs nghttp2 >= 1.57 (checked in src/http2.c).
+# em_http2 (libem_http2.a, tests t60 t61 t63 t64.., h2_server) needs nghttp2 >= 1.57 (checked in src/http2.c).
 # pkg-config libnghttp2, or NGHTTP2_PREFIX=dir (include/, lib/ or lib64/), which builds into its own
 # dir like TLS_PREFIX. Without nghttp2 everything else builds and `make test` says the h2 parts were
 # skipped. Over TLS each h2 test is the same source built with -DHTTP_TLS (h2 through ALPN).
@@ -69,7 +69,7 @@ H2_LIBS := $(shell $(PKG_CONFIG) --libs libnghttp2)
 endif
 endif
 ifeq ($(H2_FOUND),yes)
-H2_TESTS := tests/t60_h2_get tests/t61_h2_streams tests/t63_h2_continuation_flood
+H2_TESTS := tests/t60_h2_get tests/t61_h2_streams tests/t63_h2_continuation_flood tests/t64_h2_body tests/t65_h2_timeout tests/t66_h2_lifecycle
 TESTS += $(H2_TESTS)
 ifeq ($(TLS_FOUND),yes)
 H2_TLS_TESTS := $(addsuffix _tls,$(H2_TESTS))
@@ -162,7 +162,7 @@ BACKENDS ?= uring epoll
 run_tests = set -e; for b in $(BACKENDS); do echo "=== EM_BACKEND=$$b"; \
   for t in $(notdir $(TESTS)); do echo "== $$t"; EM_BACKEND=$$b $(1)/$$t; done; done
 
-no_h2_msg = $(if $(H2_TESTS),,@echo "SKIPPED: HTTP/2 tests t60 t61 t63 and libem_http2 (libnghttp2 not found by $(PKG_CONFIG), set NGHTTP2_PREFIX)")
+no_h2_msg = $(if $(H2_TESTS),,@echo "SKIPPED: HTTP/2 tests t60..t66 and libem_http2 (libnghttp2 not found by $(PKG_CONFIG), set NGHTTP2_PREFIX)")
 no_tls_msg = $(if $(TLS_TESTS),,@echo "SKIPPED: TLS tests t40..t46, the HTTP tests over TLS and libem_tls (openssl not found by $(PKG_CONFIG))")
 
 test: $(addprefix $(B_REL)/,$(notdir $(TESTS)))

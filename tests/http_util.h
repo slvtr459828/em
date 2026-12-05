@@ -40,6 +40,12 @@ static void http_tls_init(void)
 }
 #endif
 
+static _Atomic long http_read_rc;    /* "/sum": what its last read_body error was (0 = none) */
+static _Atomic long http_respond_rc; /* "/waitresp": what respond returned */
+
+/* "/sum" body pattern and checksum: byte i of a body */
+static inline unsigned char body_byte(size_t i) { return (unsigned char)(i * 31 + (i >> 8)); }
+
 static int test_handler(em_http_conn *c, const em_http_req *r, void *arg)
 {
     (void)arg;
@@ -72,7 +78,7 @@ static int test_handler(em_http_conn *c, const em_http_req *r, void *arg)
     if (r->path_len == 3 && !memcmp(r->path, "/4k", 3))
         return em_http_respond(c, 200, &ct, 1, k4_body, sizeof k4_body - 1);
     if (r->path_len == 5 && !memcmp(r->path, "/echo", 5)) { /* the whole body, read in 1..7 byte steps */
-        static char body[1 << 17];
+        static char body[1 << 20];
         size_t n = 0, step = 1;
         for (;;) {
             size_t want = step < sizeof body - n ? step : sizeof body - n;
@@ -83,6 +89,43 @@ static int test_handler(em_http_conn *c, const em_http_req *r, void *arg)
             step = step % 7 + 1;
         }
         return em_http_respond(c, 200, &ct, 1, body, n);
+    }
+    if (r->path_len == 3 && !memcmp(r->path, "/cl", 3)) { /* what the request says about its body, which stays unread */
+        int m = snprintf(buf, sizeof buf, "cl=%lld", (long long)r->content_length);
+        return em_http_respond(c, 200, &ct, 1, buf, (size_t)m);
+    }
+    if ((r->path_len == 4 && !memcmp(r->path, "/sum", 4)) ||
+        (r->path_len == 8 && !memcmp(r->path, "/slowsum", 8))) { /* read the body (any size): its length and checksum */
+        static char body[65536];
+        if (r->path_len == 8 && em_sleep_until(em_now() + 200000000ll)) return -ECANCELED; /* reads late */
+        size_t n = 0;
+        uint32_t sum = 0;
+        for (;;) {
+            ssize_t k = em_http_read_body(c, body, sizeof body);
+            if (k < 0) { /* the rest of the body is lost: say what happened */
+                atomic_store(&http_read_rc, (long)k);
+                int m = snprintf(buf, sizeof buf, "err=%zd after %zu", k, n);
+                return em_http_respond(c, 200, &ct, 1, buf, (size_t)m);
+            }
+            if (!k) break;
+            for (ssize_t i = 0; i < k; i++) sum = sum * 131 + (unsigned char)body[i];
+            n += (size_t)k;
+        }
+        int m = snprintf(buf, sizeof buf, "n=%zu sum=%u", n, sum);
+        return em_http_respond(c, 200, &ct, 1, buf, (size_t)m);
+    }
+    if (r->path_len == 7 && !memcmp(r->path, "/rdfail", 7)) { /* read the body, give up on an error without answering */
+        static char body[65536];
+        ssize_t k;
+        while ((k = em_http_read_body(c, body, sizeof body)) > 0) {}
+        atomic_store(&http_read_rc, (long)k);
+        return k < 0 ? (int)k : em_http_respond(c, 200, &ct, 1, "ok", 2);
+    }
+    if (r->path_len == 9 && !memcmp(r->path, "/waitresp", 9)) { /* answers late: respond's result is kept */
+        em_sleep_until(em_now() + 150000000ll);
+        long rc = em_http_respond(c, 200, &ct, 1, "late", 4);
+        atomic_store(&http_respond_rc, rc);
+        return 0;
     }
     if (r->path_len == 7 && !memcmp(r->path, "/noread", 7))
         return em_http_respond(c, 200, &ct, 1, "noread", 6);

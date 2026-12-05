@@ -19,6 +19,12 @@ static SSL_CTX *sctx; /* NULL = plain */
 static int handle(em_http_conn *c, const em_http_req *r, void *arg)
 {
     (void)arg;
+    /* Read the request to its end before answering, as a handler that wants the whole request does:
+     * an h2 stream error (h2spec sends several malformed requests) then reaches the handler as an
+     * error and no response goes out ahead of it. A GET has no body: one call returning 0. */
+    char scratch[512];
+    for (ssize_t n; (n = em_http_read_body(c, scratch, sizeof scratch)) != 0;)
+        if (n < 0) return (int)n;
     static const em_http_header text = { "Content-Type", 12, "text/plain", 10 };
     if (r->path_len == 1 && r->path[0] == '/') return em_http_respond(c, 200, &text, 1, "Hello, World!", 13);
     if (r->path_len == 3 && memcmp(r->path, "/4k", 3) == 0) return em_http_respond(c, 200, &text, 1, body4k, sizeof body4k);

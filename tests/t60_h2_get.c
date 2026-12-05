@@ -1,6 +1,6 @@
 /* HTTP/2: GET through nghttp2's client over h2c (plain) or h2 via ALPN (-DHTTP_TLS), against the same
- * handler the HTTP/1 tests use, which also answers h1 on the same server. M1: a request with a body is
- * answered 501 and never reaches the handler. */
+ * handler the HTTP/1 tests use, which also answers h1 on the same server. A POST with a body reaches the
+ * handler like any request (t64 covers bodies and flow control). */
 #include "h2_util.h"
 
 static int main_fn(void *arg)
@@ -30,8 +30,8 @@ static int main_fn(void *arg)
     h2_expect(ver, 200, "v=20 host=localhost"); /* version 20, :authority as host */
     h2_expect(err, 500, "");                    /* the handler failed: 500, like h1 */
     h2_expect(nor, 500, "");                    /* no response: 500 */
-    assert(post->closed && post->status == 501 && post->clen == 0); /* M1: no request bodies, no Date either */
-    assert(atomic_load(&handler_calls) == 7);   /* all but the POST */
+    h2_expect(post, 200, "abc");                /* the body, read by the handler */
+    assert(atomic_load(&handler_calls) == 8);
     h2_close(c);
 
     /* the same server, the same handler, over HTTP/1.1 (TLS: no ALPN offered) */
