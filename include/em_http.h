@@ -51,14 +51,17 @@ typedef struct em_http_conn em_http_conn; /* opaque */
 
 /* 0 in a field = default. */
 typedef struct em_http_cfg {
-    size_t   max_header_bytes;        /* read buffer = request line + headers; default 8192 */
-    size_t   max_headers;             /* default 64 */
+    size_t   max_header_bytes;        /* read buffer = request line + headers; default 8192. h2: the bytes of
+                                       * one request's path, header names and values, and the advertised
+                                       * SETTINGS_MAX_HEADER_LIST_SIZE; over it the stream is reset
+                                       * (RST_STREAM, no 431) */
+    size_t   max_headers;             /* default 64. h2: over it the stream is reset, as above */
     unsigned max_requests_per_conn;   /* close after this many; default 0 = unlimited. h2: after this many
                                        * streams the server sends GOAWAY naming the last one it serves (a
                                        * stream that arrives after it is refused: REFUSED_STREAM), the
                                        * running streams finish, then serve returns 0 */
     uint64_t max_body_bytes;          /* default 1 MiB: a larger Content-Length is answered 413
-                                       * before the handler; a chunked body over it makes
+                                       * before the handler (h2: also 501 for CONNECT); a chunked body over it makes
                                        * em_http_read_body return -EMSGSIZE */
     int64_t  header_timeout_ns;       /* first byte of a request to the end of its head; default
                                        * 30 s; -1 = none. Expiry: 408, then close. h2: from the start of
@@ -98,7 +101,11 @@ typedef struct em_http_cfg {
  * and the connection kept; more than that, an unfinished chunked body, or an Expect:
  * 100-continue body never asked for makes this response carry Connection: close.
  * 0, -EALREADY, -EINVAL (status not 100..999), -EMSGSIZE (headers over the write buffer),
- * or the send error (then the connection is dead and serve returns it). */
+ * or the send error (then the connection is dead and serve returns it).
+ * h2: no Connection header; the response goes out as nghttp2 sends it and respond returns when the
+ * stream has closed, so `body` must stay valid until then. -EINVAL for a status under 200 (no
+ * interim responses), -EMSGSIZE for more than 64 headers or over 1 KiB of header names, -ECANCELED
+ * if the peer reset the stream before or while it was sent. */
 int em_http_respond(em_http_conn *c, int status, const em_http_header *h, size_t nh,
                     const void *body, size_t len);
 

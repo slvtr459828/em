@@ -197,6 +197,7 @@ OpenSSL.
    - **M2 core: XONG** (`src/http2.c`, test `t64_h2_body`, `t65_h2_timeout`, `t66_h2_lifecycle`).
      Còn lại của M2: test tấn công và fuzz (agent khác), h2spec đầy đủ.
 3. **M3:** các đối thủ còn lại, ô churn, README, doc trong `em_http.h`.
+   - README và doc `em_http.h`: XONG.
 
 ## KHÔNG làm (đợt 2)
 

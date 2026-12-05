@@ -57,7 +57,7 @@ Lý do đầy đủ nằm trong [DESIGN.md](DESIGN.md).
 | v0.2 | TLS: `em_tls` (OpenSSL/AWS-LC qua BIO tự viết, ngoài `libem`); Rust dùng rustls trên `em::TcpStream` | Xong (CI [42615977691](https://github.com/slvtr459828/em/actions/runs/42615977691)) |
 | HTTP đợt 1 | Server HTTP/1.0 và 1.1: `em_http` (picohttpparser, ngoài `libem`), keep-alive, pipelining, body, giới hạn, timeout, lingering close, plain và TLS | Xong (bench [43468314581](https://github.com/slvtr459828/em/actions/runs/43468314581)) |
 
-Tiếp theo: HTTP/2 (đợt 2, nghttp2 + ALPN), binding Java/JS/Python.
+Tiếp theo: HTTP/2 (đợt 2: server xong, còn bench các đối thủ còn lại), binding Java/JS/Python.
 
 ## Build và test
 
@@ -267,7 +267,7 @@ static int conn(void *arg)                       // một fiber cho mỗi kết 
   dùng plain không phải link nó.
 - **SIMD:** mặc định build portable. `make HTTP_SSE42=1` bật đường SSE4.2 của picohttpparser
   trên x86, và bench luôn bật nó.
-- **Không có:** HTTP client, HTTP/2 (đợt 2), WebSocket, router, nén, sendfile. Router và
+- **Không có:** HTTP client, WebSocket, router, nén, sendfile. Router và
   middleware là việc của framework phía trên.
 
 Ví dụ chạy được, gồm plain, TLS, đọc body và nhiều worker: `bench/em_http.c` (`make
@@ -282,6 +282,45 @@ bench-em-http`), được `tests/http_curl.sh` kiểm bằng curl trên CI.
 - Ô em thua, đều so với hyper/rustls:
   - TLS churn trên uring: x86 1.11, arm 1.26; trên epoll thì ngang. Đó là IPC thấp hơn trên VM arm, cùng số lệnh với epoll (`plans/tls-fix.md`).
   - TLS keep-alive 16 conns trên epoll ở arm: 1.08. libssl tốn nhiều lệnh hơn rustls cho mỗi record (`plans/bench-cpp.md`).
+
+## HTTP/2
+
+`libem_http2.a` (nghttp2 lo framing, HPACK, flow control; em lo I/O) làm `em_http_serve` nói h2 với
+cùng `em_http_handler`, mỗi stream một fiber, nên một handler chậm không chặn stream khác. Handler
+viết cho h1 chạy nguyên trạng (`:authority` thành header `host`; `em_http_req.version` = 20).
+
+- **Có sẵn:** h2 qua `em_tls` khi ALPN chọn "h2"; h2c prior-knowledge ngay trên cổng plain, chung
+  cổng với h1. Body request qua `em_http_read_body` có flow control: chỉ gửi WINDOW_UPDATE khi
+  handler đã đọc (window 256 KiB mỗi stream, 1 MiB mỗi connection), nên bộ nhớ có trần. Giới hạn và
+  timeout lấy từ `em_http_cfg` như h1 (ánh xạ từng trường ghi ở `include/em_http.h`);
+  `max_requests_per_conn` đạt thì GOAWAY, `max_concurrent_streams` mặc định 100. Peer RST_STREAM
+  thì `em_http_read_body`/`em_http_respond` của stream đó trả `-ECANCELED`.
+- **Không có:** server push, priority, `Upgrade: h2c` (RFC 9113 đã bỏ), trailers và body stream hai
+  chiều (gRPC, đợt sau), `Expect: 100-continue` trên h2.
+- **Build:** cần nghttp2 ≥ 1.57 (tìm bằng `pkg-config libnghttp2`, hoặc `make NGHTTP2_PREFIX=dir`).
+  Link `libem_http2.a` và `-lnghttp2` kèm `-Wl,-u,em_http2_serve`: `libem_http` tham chiếu điểm vào h2
+  bằng weak symbol, mà weak symbol không kéo member nào ra khỏi archive, nên không có `-u` thì
+  `http2.o` không được link và h2 bị từ chối (ALPN không chọn được "h2", preface h2c nhận 400).
+  Chương trình chỉ dùng h1 không phải link nghttp2.
+- **ALPN:** em không đụng `SSL_CTX`, người dùng tự thêm "h2" (không có helper, vì helper buộc
+  `libem_http` tham chiếu OpenSSL). Ưu tiên h2, sau đó http/1.1:
+
+```c
+static int alpn(SSL *s, const unsigned char **out, unsigned char *outlen,
+                const unsigned char *in, unsigned inlen, void *arg)
+{
+    static const unsigned char srv[] = "\x02h2\x08http/1.1";
+    return SSL_select_next_proto((unsigned char **)out, outlen, srv, sizeof srv - 1, in, inlen) ==
+           OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_NOACK;
+}                                                // SSL_CTX_set_alpn_select_cb(ctx, alpn, NULL);
+```
+
+- **Kiểm:** h2spec (`tests/h2spec.sh`, h2c và TLS) pass hết trừ hai ca không thể pass ở đây: 3.5.2
+  (cổng cũng nói h1 nên rác thay preface nhận h1 400, h2spec đòi GOAWAY) và 5.1.1.2 (nghttp2 không
+  nhớ id stream đã đóng nên không GOAWAY). Có test tấn công (Rapid Reset, CONTINUATION flood...) và
+  fuzz.
+- **Chi phí:** mỗi stream h2 tốn khoảng 4.6x Ir của một request h1 keep-alive (8249 so với 1806,
+  callgrind), phần của em chỉ khoảng 7%, còn lại là nghttp2 (`plans/http2.md`).
 
 ## Tài liệu
 
