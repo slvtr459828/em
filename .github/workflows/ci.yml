@@ -52,6 +52,8 @@ jobs:
           fi
       - name: fuzz http (60 s, ASan + UBSan)
         run: make fuzz-http FUZZ_SECONDS=60
+      - name: fuzz http2 (60 s, ASan + UBSan)
+        run: make fuzz-http2 FUZZ_SECONDS=60
       - name: curl smoke
         run: tests/http_curl.sh
 
