@@ -295,7 +295,7 @@ run_cell_h2() {
     local srv=$1 port=$2 mode=$3 c=$4
     local TIMEFORMAT='%U %S %R' t t0 t1 u sy wall total n rps p50 p99 p999 cols tls=http url=http://127.0.0.1:$port/ log=$OUT/h2load.log
     local churn=0 a=(-c "$c") logs=("$log")
-    if [[ $mode == h2churntls ]]; then churn=1; a+=(-m 1 -t 2 -n $((c * H2_CHURN_REQS))); else a+=(-m "$H2_STREAMS" -t "$CLI_THREADS" -D "$DURATION"); fi
+    if [[ $mode == h2churntls* ]]; then churn=1; a+=(-m 1 -t "$([[ $mode == *t4 ]] && echo 4 || echo 2)" -n $((c * H2_CHURN_REQS))); else a+=(-m "$H2_STREAMS" -t "$CLI_THREADS" -D "$DURATION"); fi
     # one negotiated set for every server: em prefers AES_128, nginx and h2o AES_256 (tls_info.txt check in table.py)
     [[ $mode != *tls* ]] || { tls=https; url=https://127.0.0.1:$port/; a+=(--tls13-ciphers=TLS_AES_256_GCM_SHA384); }
     [[ $mode != *4k ]] || url+=4k
@@ -349,8 +349,8 @@ CELLS=()
 if [[ $ONLY == h2 ]]; then
     # size = the expected body length. h2c / h2tls: GET / (13 B), h2c4k / h2tls4k: GET /4k, $H2_STREAMS streams per connection.
     # h2churntls: connect + full handshake + H2_CHURN_REQS GET / (one at a time) + close, 64 concurrent connections per h2load run.
-    for c in 16 256; do CELLS+=("h2c $c 13" "h2c4k $c 4096" "h2tls $c 13" "h2tls4k $c 4096"); done
-    CELLS+=("h2churntls 64 13")
+    # exp/h2churn-t4: only the churn cell, client h2load -t 2 (h2churntls) vs -t 4 (h2churntlst4) in the same job
+    CELLS+=("h2churntls 64 13" "h2churntlst4 64 13")
 elif [[ $ONLY == http ]]; then
     # size = the expected body length. http: GET / keep-alive; httppipe: 16 requests per write; http4k: GET /4k;
     # httpchurn: connect + one GET / + RST, 64 concurrent like churn. Each round-trip is one request.
@@ -386,7 +386,7 @@ for ((r = 1; r <= ROUNDS; r++)); do
         k=$(((r - 1) % ${#srvs[@]})); srvs=("${srvs[@]:k}" "${srvs[@]:0:k}")
         for srv in "${srvs[@]}"; do
             [[ $mode == churntlsres && " ${REF_SERVERS[*]:-} " == *" $srv "* ]] && continue
-            [[ $mode == h2churntls && $srv == em-h1-* ]] && continue # the per-request h1 reference has no churn counterpart
+            [[ $mode == h2churntls* && $srv == em-h1-* ]] && continue # the per-request h1 reference has no churn counterpart
             port=$((port + 1))
             start "$srv" "$port"
             if [[ $ONLY == h2 ]]; then run_cell_h2 "$srv" "$port" "$mode" "$c"; else run_cell "$srv" "$port" "$mode" "$c" "$s" "${arg[@]}"; fi

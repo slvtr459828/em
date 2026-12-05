@@ -105,7 +105,8 @@ httpc = [c for c in cells if c[0].startswith(("http", "h2"))]
 HTTP_LABEL = {"http": "GET / keep-alive", "httppipe": "GET / pipeline 16", "http4k": "GET /4k keep-alive", "httpchurn": "churn GET / (connect + 1 request + RST)",
               "httptls": "TLS GET / keep-alive", "httpchurntls": "TLS churn GET / (connect + full handshake + 1 request + RST)",
               "h2c": "h2c GET /, 10 streams/conn", "h2c4k": "h2c GET /4k, 10 streams/conn", "h2tls": "h2 TLS GET /, 10 streams/conn", "h2tls4k": "h2 TLS GET /4k, 10 streams/conn",
-              "h2churntls": "h2 TLS churn (connect + full handshake + 4 GET / one at a time + close)"}
+              "h2churntls": "h2 TLS churn (connect + full handshake + 4 GET / one at a time + close)",
+              "h2churntlst4": "h2 TLS churn, h2load -t 4"}
 hlab = lambda c: f"{HTTP_LABEL[c[0]]}, {c[1]} conns"
 mode_name = {"churntls": "full handshake, client resumption off", "churntlsres": "resumption on, session store in the client"}
 med = lambda f, cl, srv: statistics.median(col[f][(*cl, srv)].values())
