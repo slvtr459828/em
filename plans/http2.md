@@ -203,6 +203,19 @@ OpenSSL.
      Còn lại của M2: test tấn công và fuzz (agent khác), h2spec đầy đủ.
 3. **M3:** các đối thủ còn lại, ô churn, README, doc trong `em_http.h`.
    - README và doc `em_http.h`: XONG.
+   - Đối thủ haproxy, hyper (h2c và TLS), Go (TLS) và ô `h2churntls` (bắt tay đầy đủ + 4 GET + đóng,
+     64 kết nối, h2load chạy lặp): XONG. Bench CI run 47477994472 (`e8369cc`, awslc, 9 vòng):
+     - Keep-alive: em thứ 2 sau h2o ở cả h2c và TLS, trên cả x86 và arm (thang 10, tổng x86 h2c:
+       h2o 9.02, em 6.3, haproxy 5.38, hyper 4.51, nginx 3.51; TLS: h2o 9.21, em 6.9/6.7, hyper
+       5.64, haproxy 5.08, nginx 4.64, Go 1.27). THUA CPU chỉ trước h2o (chi phí nghttp2, đã chấp
+       nhận ở M1), cộng một ô sát ngưỡng trước haproxy (h2tls4k c16 uring x86, 1.06).
+     - Churn: CPU mỗi kết nối 0.55–0.70x nginx/h2o/haproxy nhưng **THUA hyper 1.08–1.09** (uring
+       cả hai arch, epoll trên arm). em-uring có đuôi trễ churn (p99 10.5 ms x86, p999 16 ms arm)
+       trong khi em-epoll và hyper giữ 1–2 ms. Đang điều tra cả hai.
+     - Trục p99/p50 phạt server có p50 thấp: em thua nginx/hyper trên trục này nhưng p99 tuyệt đối
+       tốt hơn.
+     - Go thương lượng AES-256 với h2load (client chỉ chào AES-256), nên lý do để Go chỉ làm tham
+       chiếu không còn với h2; không đổi kết luận nên chưa sửa `REF_SERVERS`.
 
 ## KHÔNG làm (đợt 2)
 
