@@ -211,7 +211,16 @@ OpenSSL.
        nhận ở M1), cộng một ô sát ngưỡng trước haproxy (h2tls4k c16 uring x86, 1.06).
      - Churn: CPU mỗi kết nối 0.55–0.70x nginx/h2o/haproxy nhưng **THUA hyper 1.08–1.09** (uring
        cả hai arch, epoll trên arm). em-uring có đuôi trễ churn (p99 10.5 ms x86, p999 16 ms arm)
-       trong khi em-epoll và hyper giữ 1–2 ms. Đang điều tra cả hai.
+       trong khi em-epoll và hyper giữ 1–2 ms. Điều tra (local, 2026-12-05):
+       - CPU churn thua hyper: không do h2. Callgrind mỗi kết nối em-h2 1.360M Ir, hyper-h2 1.368M;
+         libcrypto chiếm 86%, nghttp2 43k, code em ~1%. `instructions:u`/`cycles:u` bằng hyper.
+         h1 cũng thua hyper ở `httpchurntls` (run 43468314581). Cùng gốc với mục "TLS churn trên
+         uring" trong `plans/http.md` (cycles kernel/IPC trên VM CI), đã chấp nhận ở đó; điều kiện
+         xét lại giữ nguyên. Không sửa.
+       - Đuôi trễ churn em-uring: không tái hiện local (máy bị tải nặng). Giả thuyết chưa kiểm:
+         client h2load 2 thread vừa bắt tay vừa bấm giờ, nên server để handshake xong lệch nhau thì
+         bị đếm trễ (plateau 11–17 ms ở mọi server trừ hyper và em-epoll). Kiểm bằng h2load `-t 4`
+         trên CI: đuôi chia theo số thread thì là artifact của ô đo.
      - Trục p99/p50 phạt server có p50 thấp: em thua nginx/hyper trên trục này nhưng p99 tuyệt đối
        tốt hơn.
      - Go thương lượng AES-256 với h2load (client chỉ chào AES-256), nên lý do để Go chỉ làm tham
