@@ -84,8 +84,8 @@ trailers để sang đợt sau, khi đã có số đo của đợt này.
 
 | `em_http_cfg` | h2 |
 |---|---|
-| `max_header_bytes` | `SETTINGS_MAX_HEADER_LIST_SIZE`. Vượt thì RST_STREAM (hoặc 431 nếu còn trả được) |
-| `max_headers` | đếm trong callback header. Vượt thì 431 |
+| `max_header_bytes` | `SETTINGS_MAX_HEADER_LIST_SIZE`. Vượt thì RST_STREAM (không trả 431: nghttp2 báo trong callback header, khi đó chưa trả response được) |
+| `max_headers` | đếm trong callback header. Vượt thì RST_STREAM, cùng lý do |
 | `max_body_bytes` | Content-Length vượt thì 413 trước handler. Body DATA vượt thì `read_body` trả `-EMSGSIZE`, như chunked ở đợt 1 |
 | `max_requests_per_conn` | tổng số stream. Đạt ngưỡng thì gửi GOAWAY, các stream đang chạy vẫn hoàn tất |
 | `header_timeout_ns` | từ lúc mở kết nối đến khi xong preface và SETTINGS; với mỗi stream, từ HEADERS đầu đến END_HEADERS |
@@ -163,7 +163,12 @@ OpenSSL.
   qua TLS. Client test là nghttp2 phía client, đã có sẵn trong cùng thư viện, không cần thêm
   dependency.
 - **h2spec** (bộ kiểm conformance chuẩn, binary Go, tải cố định một phiên bản trên CI): chạy
-  toàn bộ, mọi mục phải pass. Mục nào bỏ qua phải ghi lý do trong plan.
+  toàn bộ, mọi mục phải pass. Mục nào bỏ qua phải ghi lý do trong plan. Hai mục bỏ qua
+  (`KNOWN` trong `tests/h2spec.sh`):
+  - 3.5.2 (chỉ h2c): cổng cũng nói HTTP/1, preface rác là request h1 và nhận 400 h1, h2spec
+    muốn GOAWAY hoặc đóng.
+  - 5.1.1.2: nghttp2 không theo dõi id stream đã đóng nên không GOAWAY; sửa được chỉ khi tự
+    viết framing.
 - **Test CONTINUATION flood**, tách riêng, tên nói rõ CVE-2024-27983/28182:
   - Client là byte thô, không phải nghttp2 client (client đúng chuẩn không sinh được frame này):
     preface, SETTINGS, rồi HEADERS không có END_HEADERS, theo sau là 10.000 frame CONTINUATION
