@@ -29,11 +29,15 @@
 # nginx-h2-epoll, h2o-h2-epoll and their -tls- variants, same tables and rule as the http cells with ratios vs nginx-h2-*, and
 # (k): the em-h1-* reference (the same binary driven by h2load --h1, a --ref: printed, never judged) against em-h2-*: server
 # us per stream over us per h1 keep-alive request, the revisit condition of plans/http2.md is > 1.2x.
+# ONLY=h2 (M3): rivals also haproxy-h2-epoll and hyper-h2-epoll (+ their -tls- variants), same rule; gohttp-h2-tls-epoll is a --ref
+# (AES-128). Cell h2churntls (TLS servers only): 64 connections, each full handshake + 4 requests + close, h2load looped in short
+# runs (bench/run.sh run_cell_h2); rps = connections/s, us = server us per connection, p50/p99 = per request, handshake excluded;
+# em-h1-* has no row there ((k) skips it).
 import csv, re, statistics, sys
 from collections import defaultdict
 
 REF = set()  # --ref servers
-REF_NOTE = {"go-tls-epoll": "AES-128, 1 ticket", "gohttp-tls-epoll": "AES-128, 1 ticket"}
+REF_NOTE = {"go-tls-epoll": "AES-128, 1 ticket", "gohttp-tls-epoll": "AES-128, 1 ticket", "gohttp-h2-tls-epoll": "AES-128, 1 ticket"}
 REF_NOTE.update({f"em-h1-{t}{b}": "h2load --h1, 1 request in flight per connection" for t in ("", "tls-") for b in ("uring", "epoll")})
 
 
@@ -100,7 +104,8 @@ churntls = [c for c in cells if c[0] in ("churntls", "churntlsres")]
 httpc = [c for c in cells if c[0].startswith(("http", "h2"))]
 HTTP_LABEL = {"http": "GET / keep-alive", "httppipe": "GET / pipeline 16", "http4k": "GET /4k keep-alive", "httpchurn": "churn GET / (connect + 1 request + RST)",
               "httptls": "TLS GET / keep-alive", "httpchurntls": "TLS churn GET / (connect + full handshake + 1 request + RST)",
-              "h2c": "h2c GET /, 10 streams/conn", "h2c4k": "h2c GET /4k, 10 streams/conn", "h2tls": "h2 TLS GET /, 10 streams/conn", "h2tls4k": "h2 TLS GET /4k, 10 streams/conn"}
+              "h2c": "h2c GET /, 10 streams/conn", "h2c4k": "h2c GET /4k, 10 streams/conn", "h2tls": "h2 TLS GET /, 10 streams/conn", "h2tls4k": "h2 TLS GET /4k, 10 streams/conn",
+              "h2churntls": "h2 TLS churn (connect + full handshake + 4 GET / one at a time + close)"}
 hlab = lambda c: f"{HTTP_LABEL[c[0]]}, {c[1]} conns"
 mode_name = {"churntls": "full handshake, client resumption off", "churntlsres": "resumption on, session store in the client"}
 med = lambda f, cl, srv: statistics.median(col[f][(*cl, srv)].values())
@@ -313,6 +318,9 @@ if any(c[0].startswith("h2") for c in httpc):  # (k) per-stream cost against the
                 print(f"| {hlab(cl)} | {b} | {statistics.median(h2.values()):.2f} | {statistics.median(h1.values()):.2f} | "
                       f"{statistics.median(rs):.2f} [{min(rs):.2f}–{max(rs):.2f}] | {'revisit' if statistics.median(rs) > 1.2 else 'no'} |")
     print("\nh1: one request in flight per connection, so the connections hold 1/10 of the h2 in-flight requests; the comparison is of CPU per request, not of load.")
+if any(c[0] == "h2churntls" for c in httpc):
+    print("\nh2churntls: connections/s and server us are per connection (K = 4 requests); the latency columns are per request, from the end of the handshake "
+          "(h2load starts the clock after it). h2load runs back to back, so the server idles between runs: its CPU may read below 90%, us per connection is still valid.")
 if ref_seen := [v for v in tls_servers if v in REF]:
     print("\nReference only, not judged and not checked: " + "; ".join(f"{v} ({REF_NOTE.get(v, 'reference')})" for v in ref_seen))
 if fails:

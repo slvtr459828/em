@@ -6,7 +6,7 @@
 #      ONLY=tls: run only the TLS cells (the verdict table needs ROUNDS >= 9)
 #      ONLY=http: only the HTTP cells (plans/http.md), plain and TLS: em-http-* vs nginx, haproxy, h2o (bench/http/), hyper
 #      (bench/rust/hyper_http), Go net/http (bench/go/http); RIVALS does not apply; TLS_PREFIX builds em_http's TLS against it
-#      ONLY=h2: only the HTTP/2 cells (plans/http2.md), h2c and h2 over TLS: em-h2-* vs nginx and h2o, driven by h2load
+#      ONLY=h2: only the HTTP/2 cells (plans/http2.md), h2c and h2 over TLS: em-h2-* vs nginx, h2o, haproxy, hyper (and Go, reference), driven by h2load
 #      (nghttp2-client); the reference cells em-h1-* are the same binary driven by `h2load --h1` (per-request h1 cost)
 #      TLS_PREFIX (an OpenSSL prefix with include/ and lib[64]/: em-tls-* servers are built against it
 #      and run with it on LD_LIBRARY_PATH; bench/tls_libs.sh builds such prefixes)
@@ -52,14 +52,17 @@ esac
 HTTP_SERVERS=(em-http-uring em-http-epoll nginx-epoll haproxy-epoll h2o-epoll hyper-epoll gohttp-epoll)
 HTTP_TLS_SERVERS=(em-http-tls-uring em-http-tls-epoll nginx-tls-epoll haproxy-tls-epoll h2o-tls-epoll hyper-tls-epoll gohttp-tls-epoll)
 if [[ $ONLY == http ]]; then SERVERS=("${HTTP_SERVERS[@]}"); TLS_SERVERS=("${HTTP_TLS_SERVERS[@]}"); REF_SERVERS=(gohttp-tls-epoll); fi
-# ONLY=h2: em_http linked with libem_http2 (bench/em_http.c, make bench-em-http2) against nginx (listen ... http2) and h2o
-# (bench/http/h2o), both epoll and judged against both em-h2-*. The plain servers speak h2c (prior knowledge), the -tls- ones
-# h2 through ALPN. em-h1-*: the same binary, driven by h2load --h1 (ALPN http/1.1 over TLS): reference only, never judged;
+# ONLY=h2: em_http linked with libem_http2 (bench/em_http.c, make bench-em-http2) against nginx (listen ... http2), h2o
+# (bench/http/h2o), haproxy (bind ... proto h2 / alpn h2) and hyper (bench/rust/hyper_http h2), all epoll and judged against both
+# em-h2-*. The plain servers speak h2c (prior knowledge), the -tls- ones h2 through ALPN. gohttp-h2-tls-epoll (Go net/http, h2
+# automatic with ALPN): reference only like gohttp-tls-epoll (AES-128 by its own preference), no h2c variant (needs x/net).
+# em-h1-*: the same binary, driven by h2load --h1 (ALPN http/1.1 over TLS): reference only, never judged;
 # its server us per request is the denominator of the per-stream cost (table.py (k)).
-H2_SERVERS=(em-h2-uring em-h2-epoll nginx-h2-epoll h2o-h2-epoll em-h1-uring em-h1-epoll)
-H2_TLS_SERVERS=(em-h2-tls-uring em-h2-tls-epoll nginx-h2-tls-epoll h2o-h2-tls-epoll em-h1-tls-uring em-h1-tls-epoll)
-if [[ $ONLY == h2 ]]; then SERVERS=("${H2_SERVERS[@]}"); TLS_SERVERS=("${H2_TLS_SERVERS[@]}"); REF_SERVERS=(em-h1-uring em-h1-epoll em-h1-tls-uring em-h1-tls-epoll); fi
+H2_SERVERS=(em-h2-uring em-h2-epoll nginx-h2-epoll h2o-h2-epoll haproxy-h2-epoll hyper-h2-epoll em-h1-uring em-h1-epoll)
+H2_TLS_SERVERS=(em-h2-tls-uring em-h2-tls-epoll nginx-h2-tls-epoll h2o-h2-tls-epoll haproxy-h2-tls-epoll hyper-h2-tls-epoll gohttp-h2-tls-epoll em-h1-tls-uring em-h1-tls-epoll)
+if [[ $ONLY == h2 ]]; then SERVERS=("${H2_SERVERS[@]}"); TLS_SERVERS=("${H2_TLS_SERVERS[@]}"); REF_SERVERS=(em-h1-uring em-h1-epoll gohttp-h2-tls-epoll em-h1-tls-uring em-h1-tls-epoll); fi
 H2_STREAMS=10 # h2load -m: concurrent streams per connection
+H2_CHURN_REQS=4 # h2churntls: requests per connection (one at a time, h2load -m 1)
 CONNS=(16 256 1024)
 SIZES=(128 4096)
 SRV_CPUS=0 # one server CPU (a single number: see cpu_ticks), 1 worker; client gets 3 CPUs: plans/bench.md
@@ -122,9 +125,12 @@ build_h2() {
     make HTTP_SSE42=1 bench-em-http2 >&2
     mkdir -p "$BIN"
     cp "$d/em_http_h2" "$BIN/em-http-h2"
+    (cd bench/rust && cargo build --release --locked -p hyper_http >&2 && cp target/release/hyper_http ../../$BIN/hyper-http)
+    bench/go/build.sh "$ROOT/$BIN" http >&2
     bench/http/cert.sh >/dev/null
     bench/http/h2o/build.sh "$ROOT/$BIN" >&2
-    command -v nginx >/dev/null && command -v h2load >/dev/null || { echo "ONLY=h2 needs nginx and h2load (apt install nginx nghttp2-client)" >&2; return 1; }
+    command -v nginx >/dev/null && command -v haproxy >/dev/null && command -v h2load >/dev/null ||
+        { echo "ONLY=h2 needs nginx, haproxy and h2load (apt install nginx haproxy nghttp2-client)" >&2; return 1; }
 }
 
 build() {
@@ -209,14 +215,19 @@ start() { # server port: launches pinned in the background, waits until it accep
                hyper-tls-epoll) cmd=("$BIN/hyper-http" "$2" "$WORKERS" tls) ;;
                gohttp-epoll) cmd=("$BIN/gohttp" "$2" "$WORKERS") ;;
                gohttp-tls-epoll) cmd=("$BIN/gohttp" "$2" "$WORKERS" tls) ;; esac
-    # ONLY=h2: em-h2-* and em-h1-* are one binary (backend forced, "tls" last); the nginx and h2o launchers take "h2"
+    # ONLY=h2: em-h2-* and em-h1-* are one binary (backend forced, "tls" last); the nginx, h2o, haproxy, hyper and Go launchers take "h2"
     case $1 in em-h2-*|em-h1-*) local rest=${1#em-h?-} tlsarg=()
                    [[ $rest != tls-* ]] || { tlsarg=(tls); rest=${rest#tls-}; }
                    cmd=(env "EM_BACKEND=$rest" "$BIN/em-http-h2" "$2" "$WORKERS" "${tlsarg[@]}") ;;
                nginx-h2-epoll) cmd=(bench/http/nginx.sh "$2" "$WORKERS" h2) ;;
                nginx-h2-tls-epoll) cmd=(bench/http/nginx.sh "$2" "$WORKERS" tls h2) ;;
                h2o-h2-epoll) cmd=("$BIN/h2o-epoll" "$2" "$WORKERS") ;;
-               h2o-h2-tls-epoll) certdir=$(bench/http/cert.sh); cmd=("$BIN/h2o-epoll" "$2" "$WORKERS" "$certdir/cert.pem" "$certdir/key.pem" h2) ;; esac
+               h2o-h2-tls-epoll) certdir=$(bench/http/cert.sh); cmd=("$BIN/h2o-epoll" "$2" "$WORKERS" "$certdir/cert.pem" "$certdir/key.pem" h2) ;;
+               haproxy-h2-epoll) cmd=(bench/http/haproxy.sh "$2" "$WORKERS" h2) ;;
+               haproxy-h2-tls-epoll) cmd=(bench/http/haproxy.sh "$2" "$WORKERS" tls h2) ;;
+               hyper-h2-epoll) cmd=("$BIN/hyper-http" "$2" "$WORKERS" h2) ;;
+               hyper-h2-tls-epoll) cmd=("$BIN/hyper-http" "$2" "$WORKERS" tls h2) ;;
+               gohttp-h2-tls-epoll) cmd=("$BIN/gohttp" "$2" "$WORKERS" tls h2) ;; esac
     taskset -c $SRV_CPUS "${cmd[@]}" >/dev/null &
     pid=$!
     for _ in {1..100}; do
@@ -269,35 +280,61 @@ run_cell() {
     CELL_ROW="$rps,$cols,$p50,$p99,$p999,$res"
 }
 
-# run_cell_h2 srv port mode conns size: the h2load counterpart of run_cell, same CELL_ROW. h2load runs -D $DURATION seconds with
+# run_cell_h2 srv port mode conns: the h2load counterpart of run_cell, same CELL_ROW. h2load runs -D $DURATION seconds with
 # $H2_STREAMS streams per connection (em-h1-* servers: --h1, one request in flight per connection). Requests = "succeeded"
 # of h2load's summary; latency percentiles from --log-file (3rd column: us from request to end of response; the summary of
 # nghttp2 1.59 has no percentiles). Server CPU as in run_cell. The negotiated TLS parameters (and the ALPN h2load saw) go to
 # $OUT/tls_info.txt for the table's one-negotiated-set check.
+# h2churntls: h2load keeps its connections for the whole run, so one churn cell is many short runs back to back for $DURATION
+# seconds: each `-c $c -m 1 -n c*H2_CHURN_REQS -t 2` = $c connections, each a full TLS handshake (h2load keeps no session
+# between connections) + H2_CHURN_REQS requests one after the other + close. -t 2 divides 64 connections and 256 requests
+# evenly (-t 3 would not: some connections would get 3 requests). The row counts connections (rps = connections/s, us = server
+# us per connection); the latency is per request, from the end of the handshake (h2load starts the clock after it). Between
+# runs the server idles (the process spawn is client cost); server CPU is the busy time of its CPU over the whole loop.
 run_cell_h2() {
     local srv=$1 port=$2 mode=$3 c=$4
-    local TIMEFORMAT='%U %S %R' t t0 t1 u sy wall total rps p50 p99 p999 cols tls=http url=http://127.0.0.1:$port/ log=$OUT/h2load.log
-    local a=(-c "$c" -m "$H2_STREAMS" -t "$CLI_THREADS" -D "$DURATION" --log-file="$OUT/h2req.log")
+    local TIMEFORMAT='%U %S %R' t t0 t1 u sy wall total n rps p50 p99 p999 cols tls=http url=http://127.0.0.1:$port/ log=$OUT/h2load.log
+    local churn=0 a=(-c "$c") logs=("$log")
+    if [[ $mode == h2churntls ]]; then churn=1; a+=(-m 1 -t 2 -n $((c * H2_CHURN_REQS))); else a+=(-m "$H2_STREAMS" -t "$CLI_THREADS" -D "$DURATION"); fi
     # one negotiated set for every server: em prefers AES_128, nginx and h2o AES_256 (tls_info.txt check in table.py)
-    [[ $mode != h2tls* ]] || { tls=https; url=https://127.0.0.1:$port/; a+=(--tls13-ciphers=TLS_AES_256_GCM_SHA384); }
+    [[ $mode != *tls* ]] || { tls=https; url=https://127.0.0.1:$port/; a+=(--tls13-ciphers=TLS_AES_256_GCM_SHA384); }
     [[ $mode != *4k ]] || url+=4k
     [[ $srv != em-h1-* ]] || a+=(--h1)
-    rm -f "$OUT/h2req.log"
+    rm -f "$OUT"/h2req.log* "$log"*
     t0=$(cpu_ticks)
-    t=$( { time taskset -c $CLI_CPUS h2load "${a[@]}" "$url" >"$log"; } 2>&1 ) || { echo "h2load failed for $srv c=$c $mode: $t" >&2; exit 1; }
+    # churn: one h2load per iteration, logs h2load.log.N and h2req.log.N (N from 1); the loop forks nothing but h2load
+    t=$( { time {
+        if ((churn)); then
+            end=$((${EPOCHREALTIME/[.,]/} + DURATION * 1000000)) i=0
+            while ((${EPOCHREALTIME/[.,]/} < end)); do
+                i=$((i + 1))
+                taskset -c $CLI_CPUS h2load "${a[@]}" --log-file="$OUT/h2req.log.$i" "$url" >"$log.$i" || exit 1
+            done
+        else
+            taskset -c $CLI_CPUS h2load "${a[@]}" --log-file="$OUT/h2req.log" "$url" >"$log"
+        fi; }; } 2>&1 ) || { echo "h2load failed for $srv c=$c $mode: $t" >&2; exit 1; }
     t1=$(cpu_ticks)
     read -r u sy wall <<<"$(tail -n1 <<<"$t")"
-    total=$(sed -n 's/^requests: .* \([0-9]*\) succeeded, .*/\1/p' "$log")
-    rps=$(sed -n 's/^finished in [^,]*, \([0-9.]*\) req\/s.*/\1/p' "$log")
-    [[ ${total:-0} -gt 0 && -n $rps ]] || { echo "h2load: no succeeded requests for $srv c=$c $mode:" >&2; cat "$log" >&2; exit 1; }
-    grep -q '^requests: .* 0 failed, 0 errored, 0 timeout' "$log" || echo "warn: $srv $mode c=$c: $(grep '^requests:' "$log")" >&2
-    cols=$(awk -v u="$u" -v s="$sy" -v w="$wall" -v t0="$t0" -v t1="$t1" -v hz="$TICKS" -v n="$total" -v nc="$CLI_THREADS" \
+    ((!churn)) || logs=("$log".*)
+    [[ -e ${logs[0]} ]] || { echo "h2load: no run finished for $srv c=$c $mode (DURATION=$DURATION)" >&2; exit 1; }
+    total=$(sed -n 's/^requests: .* \([0-9]*\) succeeded, .*/\1/p' "${logs[@]}" | awk '{ s += $1 } END { print s + 0 }')
+    n=$total
+    if ((churn)); then
+        n=$((total / H2_CHURN_REQS)) # connections; a connection that lost a request counts partly, and the warning below says so
+        rps=$(awk -v n="$n" -v w="$wall" 'BEGIN { printf "%.1f", n / w }')
+    else
+        rps=$(sed -n 's/^finished in [^,]*, \([0-9.]*\) req\/s.*/\1/p' "$log")
+    fi
+    [[ $total -gt 0 && -n $rps ]] || { echo "h2load: no succeeded requests for $srv c=$c $mode:" >&2; cat "${logs[@]}" >&2; exit 1; }
+    t=$(awk '/^requests:/ && !/ 0 failed, 0 errored, 0 timeout/ { print; exit }' "${logs[@]}")
+    [[ -z $t ]] || echo "warn: $srv $mode c=$c: $t" >&2
+    cols=$(awk -v u="$u" -v s="$sy" -v w="$wall" -v t0="$t0" -v t1="$t1" -v hz="$TICKS" -v n="$n" -v nc="$CLI_THREADS" \
         'BEGIN { sc = (t1 - t0) / hz; printf "%.2f,%.2f,%.2f", (u + s) / (w * nc), sc / w, sc * 1e6 / n }')
-    read -r p50 p99 p999 < <(cut -f3 "$OUT/h2req.log" | sort -n | awk '{ v[NR] = $1 } END { if (!NR) exit 1;
+    read -r p50 p99 p999 < <(cat "$OUT"/h2req.log* | cut -f3 | sort -n | awk '{ v[NR] = $1 } END { if (!NR) exit 1;
         for (i = 1; i <= 3; i++) { k = int(NR * (i == 1 ? .5 : i == 2 ? .99 : .999)); printf "%s%d", (i > 1 ? " " : ""), v[k < 1 ? 1 : k] } print "" }') ||
         { echo "h2load: empty --log-file for $srv c=$c $mode" >&2; exit 1; }
     if [[ $tls == https ]]; then # "TLS Protocol: TLSv1.3", "Cipher: ...", "Server Temp Key: ECDH X25519 253 bits", "Application protocol: h2"
-        echo "$srv $mode: $(sed -n 's/^\(TLS Protocol\|Cipher\|Server Temp Key\|Application protocol\): //p' "$log" | tr '\n' ' ')" >>"$OUT/tls_info.txt"
+        echo "$srv $mode: $(sed -n 's/^\(TLS Protocol\|Cipher\|Server Temp Key\|Application protocol\): //p' "${logs[0]}" | tr '\n' ' ')" >>"$OUT/tls_info.txt"
     fi
     CELL_ROW="$rps,$cols,$p50,$p99,$p999,-"
 }
@@ -311,8 +348,9 @@ mkdir -p "$OUT"
 CELLS=()
 if [[ $ONLY == h2 ]]; then
     # size = the expected body length. h2c / h2tls: GET / (13 B), h2c4k / h2tls4k: GET /4k, $H2_STREAMS streams per connection.
-    # No churn cell yet (plans/http2.md M3).
+    # h2churntls: connect + full handshake + H2_CHURN_REQS GET / (one at a time) + close, 64 concurrent connections per h2load run.
     for c in 16 256; do CELLS+=("h2c $c 13" "h2c4k $c 4096" "h2tls $c 13" "h2tls4k $c 4096"); done
+    CELLS+=("h2churntls 64 13")
 elif [[ $ONLY == http ]]; then
     # size = the expected body length. http: GET / keep-alive; httppipe: 16 requests per write; http4k: GET /4k;
     # httpchurn: connect + one GET / + RST, 64 concurrent like churn. Each round-trip is one request.
@@ -348,6 +386,7 @@ for ((r = 1; r <= ROUNDS; r++)); do
         k=$(((r - 1) % ${#srvs[@]})); srvs=("${srvs[@]:k}" "${srvs[@]:0:k}")
         for srv in "${srvs[@]}"; do
             [[ $mode == churntlsres && " ${REF_SERVERS[*]:-} " == *" $srv "* ]] && continue
+            [[ $mode == h2churntls && $srv == em-h1-* ]] && continue # the per-request h1 reference has no churn counterpart
             port=$((port + 1))
             start "$srv" "$port"
             if [[ $ONLY == h2 ]]; then run_cell_h2 "$srv" "$port" "$mode" "$c"; else run_cell "$srv" "$port" "$mode" "$c" "$s" "${arg[@]}"; fi
@@ -356,7 +395,7 @@ for ((r = 1; r <= ROUNDS; r++)); do
         done
     done
 done
-rm -f "$OUT/rps.tmp" "$OUT/h2req.log" "$OUT/h2load.log"
+rm -f "$OUT/rps.tmp" "$OUT"/h2req.log* "$OUT"/h2load.log*
 
 # memory per idle TLS connection (own table), after the cells so a failure here keeps the cell results
 if [[ $ONLY == http || $ONLY == h2 ]]; then : >"$OUT/rss.md"; else bench/rss_tls.sh | tee "$OUT/rss.md" >&2; fi
