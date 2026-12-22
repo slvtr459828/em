@@ -1,5 +1,8 @@
 # HTTP — đợt 2: server HTTP/2
 
+**Trạng thái (2026-12-22): XONG** M1, M2, M3. Còn mở một mục đo đạc không chặn: đuôi trễ churn TLS
+của em-uring (xem M3), chờ máy có CPU cách ly.
+
 Đợt 1 (`plans/http.md`) đã xong: server HTTP/1.0 và 1.1, plain và TLS. Đợt này thêm HTTP/2 cho cùng
 handler. Mục tiêu đặt lúc khởi động (2026-11-15): **web trước, gRPC sau**. Body stream hai chiều và
 trailers để sang đợt sau, khi đã có số đo của đợt này.
@@ -200,7 +203,9 @@ OpenSSL.
 2. **M2:** body và flow control, giới hạn, timeout, GOAWAY, RST, test tấn công, h2spec đầy đủ,
    fuzz.
    - **M2 core: XONG** (`src/http2.c`, test `t64_h2_body`, `t65_h2_timeout`, `t66_h2_lifecycle`).
-     Còn lại của M2: test tấn công và fuzz (agent khác), h2spec đầy đủ.
+   - Test tấn công (t70 Rapid Reset, t71 HPACK bomb, t72 SETTINGS/PING flood) và fuzz libFuzzer
+     (CI, ASan + UBSan, 60 s): XONG (`30d0b42`). h2spec đầy đủ: XONG, trừ 3.5.2 và 5.1.1.2 (lý do ở
+     mục Kiểm thử).
 3. **M3:** các đối thủ còn lại, ô churn, README, doc trong `em_http.h`.
    - README và doc `em_http.h`: XONG.
    - Đối thủ haproxy, hyper (h2c và TLS), Go (TLS) và ô `h2churntls` (bắt tay đầy đủ + 4 GET + đóng,

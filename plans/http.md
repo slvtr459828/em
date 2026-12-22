@@ -1,6 +1,6 @@
 # HTTP — đợt 1: server HTTP/1.0 và HTTP/1.1
 
-Các đợt sau (chưa nằm trong plan này): đợt 2 là HTTP/2 (nghttp2 + ALPN); đợt 3 là HTTP/3, chỉ
+Các đợt sau (chưa nằm trong plan này): đợt 2 là HTTP/2 (nghttp2 + ALPN, xong, `plans/http2.md`); đợt 3 là HTTP/3, chỉ
 làm nếu em nhắm tới edge/CDN, và sẽ quyết sau khi có số của đợt 1 và 2.
 
 ## Cổng chặn

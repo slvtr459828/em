@@ -56,8 +56,9 @@ Lý do đầy đủ nằm trong [DESIGN.md](DESIGN.md).
 | v0.1 | offload + DNS | Xong |
 | v0.2 | TLS: `em_tls` (OpenSSL/AWS-LC qua BIO tự viết, ngoài `libem`); Rust dùng rustls trên `em::TcpStream` | Xong (CI [42615977691](https://github.com/slvtr459828/em/actions/runs/42615977691)) |
 | HTTP đợt 1 | Server HTTP/1.0 và 1.1: `em_http` (picohttpparser, ngoài `libem`), keep-alive, pipelining, body, giới hạn, timeout, lingering close, plain và TLS | Xong (bench [43468314581](https://github.com/slvtr459828/em/actions/runs/43468314581)) |
+| HTTP đợt 2 | Server HTTP/2: `libem_http2` (nghttp2), ALPN "h2" và h2c prior-knowledge, cùng handler `em_http`, body và flow control, giới hạn, timeout, GOAWAY/RST, h2spec, test tấn công, fuzz | Xong (bench [47477994472](https://github.com/slvtr459828/em/actions/runs/47477994472)) |
 
-Tiếp theo: HTTP/2 (đợt 2: server xong, còn bench các đối thủ còn lại), binding Java/JS/Python.
+Tiếp theo: chưa chốt. Ứng viên: body stream hai chiều và trailers trên h2 (gRPC), binding Java/JS/Python; HPACK và framing tự viết đã xếp sau các đợt HTTP.
 
 ## Build và test
 
@@ -321,6 +322,12 @@ static int alpn(SSL *s, const unsigned char **out, unsigned char *outlen,
   fuzz.
 - **Chi phí:** mỗi stream h2 tốn khoảng 4.6x Ir của một request h1 keep-alive (8249 so với 1806,
   callgrind), phần của em chỉ khoảng 7%, còn lại là nghttp2 (`plans/http2.md`).
+- **Đo** (workflow `bench`, `h2only=true`, server 1 CPU, 9 vòng, x86 và arm64): keep-alive em đứng
+  thứ 2 sau h2o ở cả h2c và TLS, trước haproxy, hyper, nginx và Go; thua CPU h2o ở các ô keep-alive
+  (chi phí nghttp2, đã chấp nhận). Churn TLS (bắt tay + 4 GET + đóng): CPU mỗi kết nối 0.55–0.70x
+  nginx/h2o/haproxy, thua hyper 1.08–1.09 (cùng số lệnh, IPC trên VM như h1); em-uring có đuôi trễ
+  churn p99 7–10 ms so với 1–1.5 ms của em-epoll, nguyên nhân chưa rõ, đã loại trừ client và
+  scheduler (`plans/http2.md`).
 
 ## Tài liệu
 
